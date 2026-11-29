@@ -750,6 +750,14 @@ public class SystemEventBoostServiceConfig
     public int StudySessionMinutes { get; set; } = 45;
     public int StudyBreakMinutes { get; set; } = 10;
     public int StudyBreakIntervalSeconds { get; set; } = 180;
+
+    /// <summary>
+    /// 与「黑盒」插件的低头抓包规则联动（默认关闭）。
+    /// 开启后进入学习阶段会自动启用该规则、放风/退出时暂停；未装黑盒或规则不存在时静默跳过。
+    /// 关闭则完全不读写其它插件的数据，纯粹按本插件节律督导。
+    /// </summary>
+    public bool StudySyncBlackBox { get; set; }
+
     public string StudyPrompt { get; set; } =
         "【专注学习督导】主人专注学习中。1. 若接入状态感知与屏幕查看且正专心学习/看资料，则保持静默不打扰；2. 若发现未报备摸鱼/发呆/切游戏/离座，及时督促收心并调用 <ResetStudyFocus/> 重置巡检阶梯；3. 若主人主动提问，直击核心快速解答。";
 

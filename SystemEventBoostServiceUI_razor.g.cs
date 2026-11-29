@@ -1994,13 +1994,33 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
             __builder.OpenElement(s++, "div");
             __builder.AddAttribute(s++, "class", "seb-card");
             RenderModeHeader(__builder, ref s, "study_inner", "启用专注学习模式",
-                "45 分钟专注冲刺 + 10 分钟放风休息，采用阶梯退避巡检，自动同步黑盒「低头 30 秒抓包」触发器。",
+                "45 分钟专注冲刺 + 10 分钟放风休息，采用阶梯退避巡检；可选联动黑盒「低头 30 秒抓包」规则。",
                 Configuration.StudyModeEnabled, Configuration.MasterStudyMode,
                 v =>
                 {
                     Configuration.StudyModeEnabled = v;
                     SafeModule?.SyncStudyModeTrigger(v);
                 });
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            RenderSwitchRow(__builder, ref s, "联动黑盒「低头30秒抓包」规则（默认关闭，开启后由本插件接管该规则开关）",
+                Configuration.StudySyncBlackBox,
+                v =>
+                {
+                    if (v == false)
+                    {
+                        SafeModule?.SyncStudyModeTrigger(false);
+                        Configuration.StudySyncBlackBox = false;
+                    }
+                    else
+                    {
+                        Configuration.StudySyncBlackBox = true;
+                        SafeModule?.SyncStudyModeTrigger(Configuration.StudyModeEnabled);
+                    }
+                    StateHasChanged();
+                });
+            __builder.CloseElement();
 
             if (SafeModule is { } modStudy)
             {

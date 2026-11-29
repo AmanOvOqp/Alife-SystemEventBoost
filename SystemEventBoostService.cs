@@ -1014,7 +1014,7 @@ public class SystemEventBoostService(
         }
 
         if (string.IsNullOrWhiteSpace(effectivePrompt))
-            effectivePrompt = "[系统] 第二主轨（Track B）触发：你当前正同时跟进「{task}」。请以轻量的一两句话汇报或提醒，不要打断主线程。";
+            effectivePrompt = $"[系统] 第二主轨（Track B）触发：你当前正同时跟进「{taskName}」。请以轻量的一两句话汇报或提醒，不要打断主线程。";
 
         return (taskName, bound, triggerMode, autoLoop, maxTimes, effectiveSpec, effectivePrompt, resetOnInteract, sourceLabel);
     }
@@ -1195,7 +1195,6 @@ public class SystemEventBoostService(
             return;
         if (Configuration.TrackBSuppressInWorkMode && IsWorkModeActive)
             return;
-
         if (TrackBNextActivityTime == null)
         {
             var eff = ResolveTrackBEffective();
@@ -1206,6 +1205,14 @@ public class SystemEventBoostService(
             (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
             TrackBNextActivityTime = nextAt;
             SaveTrackBState();
+            return;
+        }
+
+        if (IsPeakSuppressedNow)
+        {
+            // 峰谷省资源：高峰时段第二主轨同样不触发，到点后按 5 分钟粒度顺延，谷时恢复后继续
+            if (DateTime.Now >= TrackBNextActivityTime.Value)
+                TrackBNextActivityTime = DateTime.Now.AddMinutes(5);
             return;
         }
 
@@ -1816,7 +1823,7 @@ public class SystemEventBoostService(
             }
         }
 
-        bool peakActive = Configuration.MasterPeakMode && Configuration.PeakModeEnabled && IsPeakHour(DateTime.Now);
+        bool peakActive = IsPeakSuppressedNow;
         if (peakActive && forceNextPoke)
             forceNextPoke = false;
         else if (peakActive && (Configuration.PeakSuppressGameMode || IsGameModeActive == false))
@@ -1932,6 +1939,10 @@ public class SystemEventBoostService(
         NextActivity();
     }
 
+    /// <summary>当前是否处于「峰谷暂停自发活动」状态（节假日豁免与生效星期已在 IsPeakHour 内处理）</summary>
+    internal bool IsPeakSuppressedNow =>
+        Configuration.MasterPeakMode && Configuration.PeakModeEnabled && IsPeakHour(DateTime.Now);
+
     bool IsPeakHour(DateTime now)
     {
         DateTime bj = now.ToUniversalTime().AddHours(8);
@@ -1957,6 +1968,9 @@ public class SystemEventBoostService(
 
     public void SyncStudyModeTrigger(bool enable)
     {
+        // 默认不碰其它插件的数据：只有用户在面板显式开启「联动黑盒低头抓包」后才读写
+        if (Configuration.StudySyncBlackBox == false)
+            return;
         try
         {
             if (string.IsNullOrWhiteSpace(CharacterName))
