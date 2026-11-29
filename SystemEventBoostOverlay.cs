@@ -8,7 +8,7 @@ namespace Alife.Plugin.SystemEventBoost;
 public readonly record struct OverlayCharSnapshot
 {
     public required string Name { get; init; }
-    /// <summary>状态码：period/sleep/work/game/cute/dnd/peak（决定挂件配色）</summary>
+    /// <summary>状态码：period/sleep/work/study/break/game/cute/dnd/peak/stall（决定挂件配色）</summary>
     public required string StateCode { get; init; }
     /// <summary>状态文本（与配置页 ActivityStatus 一致）</summary>
     public required string StateText { get; init; }
@@ -40,23 +40,37 @@ public readonly record struct OverlayCharSnapshot
     public double? FreeX { get; init; }
     /// <summary>胶囊自由位置 Y（null=跟随编组锚定）</summary>
     public double? FreeY { get; init; }
+
+    // ---- 第二主轨（Track B）快照 ----
+    public long? TrackBNextMs { get; init; }
+    public string? TrackBTask { get; init; }
+    public string? TrackBSourceLabel { get; init; }
+    public string? TrackBMode { get; init; }
+    public int TrackBTriggeredCount { get; init; }
+    public int TrackBMaxTimes { get; init; }
+    public long? TrackBAlertUntilMs { get; init; }
+    public string? TrackBToastText { get; init; }
+
+    // ---- 连环催办轰炸（Bombard）快照 ----
+    public int BombardActiveCount { get; init; }
+    public string? BombardLeadId { get; init; }
+    public string? BombardLeadTask { get; init; }
+    public int BombardCurrentRound { get; init; }
+    public int BombardMaxRounds { get; init; }
+    public long? BombardNextMs { get; init; }
 }
 
 /// <summary>
 /// 倒计时挂件的角色注册表（静态）。
-/// 挂件由框架 globalUI 全局 Blazor 组件渲染（见 <see cref="CountdownOverlayWidget"/>），
-/// 本类只保留"角色名 → 模块实例"的注册与快照生成：
-/// 不再有本地 HTTP 服务、端口、令牌、心跳与 ElectronNET 注入注入，故障面大幅缩小。
+/// 挂件由框架 globalUI 全局 Blazor 组件渲染（见 <see cref="CountdownOverlayWidget"/>）。
 /// </summary>
 static class CountdownOverlayManager
 {
     static void Log(string msg) => Console.WriteLine($"[主动事件增强] {msg}");
 
-    // 角色名 → 模块实例（挂件渲染线程读，模块生命周期写）
     static readonly object sync = new();
     static readonly Dictionary<string, SystemEventBoostService> instances = new();
 
-    /// <summary>注册模块实例（OnAwake 调用）。</summary>
     public static void Register(SystemEventBoostService instance)
     {
         string name = instance.CharacterName;
@@ -71,13 +85,11 @@ static class CountdownOverlayManager
         Log($"倒计时挂件已注册角色 [{name}]（{StatusText}）");
     }
 
-    /// <summary>注销模块实例（OnDestroy 调用）。</summary>
     public static void Unregister(SystemEventBoostService instance)
     {
         bool removed = false;
         lock (sync)
         {
-            //按实例匹配移除（热重载时新实例可能已覆盖同名键）
             foreach (string key in instances
                          .Where(kv => ReferenceEquals(kv.Value, instance))
                          .Select(kv => kv.Key).ToList())
@@ -90,14 +102,12 @@ static class CountdownOverlayManager
             Log($"倒计时挂件已注销角色 [{instance.CharacterName}]（{StatusText}）");
     }
 
-    /// <summary>按角色名取模块实例（挂件交互：催一下/隐藏/拖动落点/切换显示模式）</summary>
     public static SystemEventBoostService? Find(string name)
     {
         lock (sync)
             return instances.GetValueOrDefault(name);
     }
 
-    /// <summary>当前可见胶囊快照（按角色名排序；仅包含开启了挂件开关的角色）</summary>
     public static List<OverlayCharSnapshot> Snapshot()
     {
         List<OverlayCharSnapshot> snaps;
@@ -122,7 +132,6 @@ static class CountdownOverlayManager
         return snaps;
     }
 
-    /// <summary>挂件是否已被任意角色开启显示</summary>
     public static bool HasAnyVisible
     {
         get
@@ -132,7 +141,6 @@ static class CountdownOverlayManager
         }
     }
 
-    /// <summary>挂件运行状态（供配置面板显示）</summary>
     public static string StatusText
     {
         get

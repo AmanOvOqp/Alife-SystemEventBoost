@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Alife.Framework;
@@ -18,7 +21,7 @@ namespace Alife.Plugin.SystemEventBoost;
 
 [Module(
     "主动事件增强版",
-    "定时任务、报点模式、工作模式与游戏/睡眠/峰谷/勿扰/撒娇等陪伴模式，外加对话窗口倒计时挂件；并实现官方 ISystemEventService（QQ 群聊/私聊消息直接重置报点倒计时）。详细说明见设置面板内的「插件说明」。",
+    "定时任务、灵活计时报点模式、Track B 第二主轨（自建库与多开主任务）、专注学习模式、连环催办轰炸与陪伴模式，外加对话窗口自由拖拽倒计时挂件；实现官方 ISystemEventService。",
     url: "https://github.com/L134283/Alife-SystemEventBoost",
     defaultCategory: "Doro的妙妙工具",
     editorUI: typeof(SystemEventBoostServiceUI),
@@ -41,20 +44,11 @@ public class SystemEventBoostService(
         {
             SystemEventBoostServiceConfig old = _configuration;
             _configuration = value;
-            // UI 面板保存配置后,框架直接替换 Configuration 对象(热应用),但模块实例不会重建、
-            // OnStart 不会重跑,nextActivityTime 等调度状态仍停留在旧配置计算的时刻:
-            // 挂件倒计时与实际间隔不符,且要等旧报点时刻到达才恢复(期间反复改配置也一直不对)。
-            // 这里检测调度相关配置的变化,立即按新配置重新对齐下次活跃时间。
-            //
-            // 注意不要加 IsStarted 守卫:角色激活时模块先以默认配置跑完 OnAwake/OnStart(并可能已排出
-            // 第一个周期的时刻),框架随后才把磁盘里的真实配置热应用进来,而此刻 IsStarted 往往还没置位。
-            // 若跳过重排,激活后的第一个周期就会沿用"默认配置算出的间隔/峰谷抑制状态"(要等下一个 tick
-            // 才纠正,表现为刚激活时挂件间隔与配置不符)。ResetScheduling 只改时刻、无副作用,提前执行安全。
-            // (若框架是「就地更新配置字段」而非替换对象,setter 不会被调用,由 TickActivity 的配置指纹校验兜底)
             if (old != null && old != value && SchedulingConfigChanged(old, value))
             {
                 try
                 {
+                    SyncTrackBFromConfigChange(old, value);
                     ResetScheduling();
                 }
                 catch (Exception ex)
@@ -67,87 +61,86 @@ public class SystemEventBoostService(
 
     #region 运行时状态
 
-    DateTime nextActivityTime;        // 下次自主活跃报点时间（周期/游戏/撒娇共用调度）
-    DateTime lastScheduleTime;        // 当前报点间隔的起点（挂件进度环用；仅周期类路径记录）
-    DateTime? awakeReminderTime;      // Awake 定点报时时间
+    DateTime nextActivityTime;
+    DateTime lastScheduleTime;
+    DateTime? awakeReminderTime;
     string awakeReminderRemark = "";
-    int continuousTimerCount;         // 连续触发次数（官方翻倍机制）
-    bool forceNextPoke;               // 主人手动催促：下次报点绕过高峰抑制
-    DateTime? sleepUntil;             // 睡眠结束时间（null=未设置倒计时）
-    bool sleepWaitForUser;            // 睡眠等待主人消息唤醒
-    bool groupSilenceFlag;            // 本次Chat是否被睡眠静默占位改写（防误判唤醒）
-    bool sleepWakePending;            // 睡醒提示待发送：到点自动醒→随本轮报点发出；主人先发消息→并入那条消息
-    bool handlersBound;               // ChatBot 事件是否已绑定（OnAwake 可能被热重载重复调用）
-    bool reportPromptPreInjected;     // 本次启动是否已把报点提示词预注入系统提示词（对齐官方闲时行动建议预注入）
-    DateTime lastUserInteractionTime; // 最近真实互动时间（撒娇智能节流）
-    string? scheduleFingerprint;      // 当前排期所用的「调度相关配置」指纹（见 BuildScheduleFingerprint）
+    int continuousTimerCount;
+    bool forceNextPoke;
+    DateTime? sleepUntil;
+    bool sleepWaitForUser;
+    bool groupSilenceFlag;
+    bool sleepWakePending;
+    bool handlersBound;
+    bool reportPromptPreInjected;
+    DateTime lastUserInteractionTime;
+    string? scheduleFingerprint;
+    DateTime lastTickTime;
 
-    // ===== 框架更新循环 =====
-    // 4.5.3/4.5.4 曾用「自有周期循环 + 停摆看门狗」绕过框架的一个缺陷：
-    // ChatActivity.StartTimer 边遍历 container.Instances 边 await 各模块 UpdateAsync，
-    // 而插件加载/卸载、角色配置变更会在别的线程就地增删该集合，撞上就抛 Collection was modified
-    // 并被吞掉，该角色的更新循环永久停止且永不重启（报点停摆、重载插件后挂件不回来、其它模块失去 OnStart）。
-    // Alife.Client 4.5.0 已把容器遍历与增删用 containerLock 串行化（ChatActivity.StartTimer / OnModulesLoaded /
-    // OnModulesUnloaded / OnCharacterChangedAsync 全部加锁），根因消除，故 4.6.0 撤掉自有循环、
-    // 周期工作回归框架的 OnUpdate；只保留"长时间收不到更新回调"的只读告警（见 LastTickTime）。
-    DateTime lastTickTime;            // 框架更新循环最后一次调用本模块 OnUpdate 的时间（挂件据此告警）
+    DateTime lastTimerResetTime;
+    string lastResetSource = "";
 
-    // ===== 倒计时重置来源（接管 ISystemEventService 后由 QQ 插件驱动）=====
-    DateTime lastTimerResetTime;      // 最近一次重置倒计时的时刻（双路径去重用）
-    string lastResetSource = "";      // 最近一次重置倒计时的来源描述（供 UI / 挂件显示）
+    int studyFocusLevel;
+    DateTime? studyPhaseStartTime;
+    bool isStudyBreakPhase;
 
-    // ===== 工作模式运行时状态 =====
-    WorkPhase workPhase;              // 工作模式阶段
-    string workTask = "";             // 当前工作任务描述
-    List<WorkStep> workSteps = [];    // 步骤队列
-    int workCurrentIndex = -1;        // 当前执行中的步骤索引
-    DateTime workPhaseStartTime;      // 当前阶段开始时间（用于超时判断）
-    DateTime workStepStartTime;       // 当前步骤开始时间（用于单步超时判断）
-    StringBuilder workPlanBuffer = new(); // 收集 AI 输出的计划文本
-    readonly HashSet<Guid> workSessionTaskIds = []; // 本次工作会话期间创建的一次性任务（可选在结束时清理）
+    public DateTime? TrackBNextActivityTime { get; set; }
+    public string CurrentTrackBTask { get; set; } = "";
+    public string CurrentTrackBSourceLabel { get; set; } = "自建";
+    public string CurrentTrackBMode { get; set; } = "Poke";
+    public int TrackBTriggeredCount { get; set; }
+    public int CurrentTrackBMaxTimes { get; set; }
+    DateTime? trackBAlertUntil;
+    string? trackBToastText;
+    DateTime? trackBLastFiredAt;
+    string? trackBLastTaskName;
+    readonly object trackBStateLock = new();
+
+    readonly List<BombardTaskItem> bombardTasks = [];
+    readonly object bombardLock = new();
+
+    WorkPhase workPhase;
+    string workTask = "";
+    List<WorkStep> workSteps = [];
+    int workCurrentIndex = -1;
+    DateTime workPhaseStartTime;
+    DateTime workStepStartTime;
+    StringBuilder workPlanBuffer = new();
+    readonly HashSet<Guid> workSessionTaskIds = [];
 
     bool IsSleeping => sleepWaitForUser || (sleepUntil != null && sleepUntil > DateTime.Now);
+    bool IsStudyModeActive => Configuration.MasterStudyMode && Configuration.StudyModeEnabled;
     bool IsGameModeActive => Configuration.MasterGameMode && Configuration.GameModeEnabled;
     bool IsCuteModeActive => Configuration.MasterCuteMode && Configuration.CuteModeEnabled;
     bool IsDndActive => Configuration.MasterDndMode && Configuration.DndModeEnabled;
     bool IsWorkModeActive => Configuration.MasterWorkMode
         && workPhase is WorkPhase.Planning or WorkPhase.Executing or WorkPhase.Paused;
 
+    string CharacterStorageDir => Path.Combine(
+        Alife.Foundation.AlifePath.StorageFolderPath,
+        string.IsNullOrWhiteSpace(Character?.StorageKey) ? Path.Combine("Character", "__unknown__") : Character!.StorageKey,
+        "SystemEventBoost");
+
+    string TrackBStatePath => Path.Combine(CharacterStorageDir, "trackb_state.json");
+    string BombardStatePath => Path.Combine(CharacterStorageDir, "bombard_state.json");
+
     #endregion
 
-    #region UI 展示数据（供配置面板实时显示）
+    #region UI 展示数据
 
-    /// <summary>距下次自主活跃报点的剩余时间（供 UI 倒计时显示）</summary>
     public DateTime NextActivityTime => nextActivityTime;
-
-    /// <summary>是否处于睡眠（供 UI 显示）</summary>
     public bool IsSleepingNow => IsSleeping;
-
-    /// <summary>睡眠结束时间（null=等待主人消息唤醒）</summary>
     public DateTime? SleepEndTime => sleepUntil;
-
-    /// <summary>是否等待主人消息唤醒</summary>
     public bool SleepAwaitingUser => sleepWaitForUser;
-
-    /// <summary>工作模式阶段</summary>
     public WorkPhase CurrentWorkPhase => workPhase;
-
-    /// <summary>当前工作步骤（1 基；0=未开始）</summary>
     public int CurrentWorkStep => workCurrentIndex >= 0 ? workCurrentIndex + 1 : 0;
-
-    /// <summary>工作步骤总数</summary>
     public int TotalWorkSteps => workSteps.Count;
-
-    /// <summary>当前工作任务</summary>
     public string CurrentWorkTask => workTask;
-
-    /// <summary>Awake 定点报时时间</summary>
     public DateTime? AwakeTime => awakeReminderTime;
-
-    /// <summary>距最近一次框架更新回调的秒数（供 UI / 挂件检测更新循环停摆）</summary>
     public double TickAgeSeconds => (DateTime.Now - lastTickTime).TotalSeconds;
+    public bool IsStudyBreakPhaseNow => isStudyBreakPhase;
+    public int StudyFocusLevelNow => studyFocusLevel;
 
-    /// <summary>当前报点间隔已走过的百分比（0-100；睡眠/工作等无间隔概念的场景返回 0）</summary>
     public double IntervalProgressPercent
     {
         get
@@ -159,48 +152,42 @@ public class SystemEventBoostService(
         }
     }
 
-    /// <summary>最近一次倒计时重置的来源描述（如「群聊/私聊消息（QQ插件）」「主人对话」）</summary>
     public string LastResetSource => lastResetSource;
-
-    /// <summary>最近一次倒计时重置的时刻</summary>
     public DateTime? LastResetTime => lastTimerResetTime == default ? null : lastTimerResetTime;
-
-    /// <summary>当前调度状态描述（供 UI 显示报点类型/抑制原因）</summary>
     public string ActivityStatus => ClassifyActivity().Text;
-
-    /// <summary>角色名（倒计时挂件注册键）</summary>
     public string CharacterName => Character?.Name ?? "";
+    public string OverlayStateCode => ClassifyActivity().Code;
 
-    /// <summary>角色是否同时启用了官方「主动事件」（功能重叠，双套报点）</summary>
     public bool OfficialSystemEventEnabled =>
         Character?.Modules?.Contains("Alife.Function.SystemEvent.SystemEventService") ?? false;
 
-    /// <summary>
-    /// 角色是否启用了官方 5.x 的「定时任务」插件（Alife.Function.TimedTask，提供同名 &lt;Awake&gt;/&lt;Await&gt;）。
-    /// 启用时本插件不再注册这两个函数，避免同名处理器被执行两次（双倍报点/重复计时）。
-    /// </summary>
     public bool OfficialTimedTaskEnabled =>
         Character?.Modules?.Contains("Alife.Function.SystemEvent.TimedTaskService") ?? false;
 
-    /// <summary>挂件状态码：period/sleep/work/game/cute/dnd/peak（决定挂件配色）</summary>
-    public string OverlayStateCode => ClassifyActivity().Code;
+    public IReadOnlyList<BombardTaskItem> GetBombardTasksSnapshot()
+    {
+        lock (bombardLock)
+            return bombardTasks.ToList();
+    }
 
-    /// <summary>模式优先级判定（ActivityStatus 与 OverlayStateCode 的统一来源，避免两份逻辑改一处漏一处）</summary>
     (string Code, string Text) ClassifyActivity()
     {
-        //框架更新循环长时间没有回调本模块：周期工作已停摆。
-        //（4.5.0 已从根上修复容器并发导致的循环中断，这里只作只读告警，不再自己起循环兜底）
         if (TickAgeSeconds > 30)
             return ("stall", "框架更新循环已停止·请停用后重新激活");
         if (IsWorkModeActive)
             return ("work", $"工作模式·{workPhase}");
         if (IsSleeping)
             return ("sleep", sleepWaitForUser ? "睡眠中·等待主人消息" : "睡眠中·倒计时中");
+        if (IsStudyModeActive)
+        {
+            if (isStudyBreakPhase)
+                return ("break", $"学习放风中 ({Configuration.StudyBreakMinutes}m)");
+            return ("study", $"学习专注 Lv.{studyFocusLevel}");
+        }
         if (Configuration.MasterPeakMode && Configuration.PeakModeEnabled)
         {
             if (IsPeakHour(DateTime.Now))
                 return ("peak", "高峰时段·自主活跃已暂停");
-            //节假日豁免：峰谷不生效（谷价），状态按正常周期报点展示，仅文案提示
             if (Configuration.PeakHolidayExempt && TodayHolidayName is string holiday)
                 return ("period", $"节假日（{holiday}）·峰谷已豁免");
         }
@@ -210,57 +197,45 @@ public class SystemEventBoostService(
             return ("cute", "撒娇");
         if (IsDndActive)
             return ("dnd", "勿扰");
-        return ("period", "周期报点");
+        CustomReportMode? activeMode = GetActiveReportMode();
+        return ("period", activeMode != null ? $"报点·{activeMode.Name}" : "周期报点");
     }
 
-    /// <summary>挂件『催一下』：立即触发一次自主活跃（用户主动操作优先于各模式压制）</summary>
     public void TriggerActivityNow()
     {
         if (IsSleeping)
         {
             WakeUp(silent: false);
-            nextActivityTime = DateTime.Now;   //唤醒的同时立即排一轮报点，不用等到下一个间隔
+            nextActivityTime = DateTime.Now;
             lastScheduleTime = DateTime.Now;
-            Console.WriteLine($"[主动事件增强] 挂件催一下：唤醒睡眠角色 [{CharacterName}]");
             return;
         }
-
         if (IsWorkModeActive)
         {
-            //工作模式下不抢调度，改为催促当前步骤进度
             interactor.Poke("(主人在挂件上点了「催促进度」：请汇报当前步骤进展，或尽快完成当前步骤后继续)");
-            Console.WriteLine($"[主动事件增强] 挂件催一下：[{CharacterName}] 工作模式中，已发送催促");
             return;
         }
-
-        //高峰抑制场景：置绕过标记（仅当当前确实被抑制，避免标记残留到之后的高峰期造成计划外报点）
         if (Configuration.MasterPeakMode && Configuration.PeakModeEnabled && IsPeakHour(DateTime.Now))
             forceNextPoke = true;
         nextActivityTime = DateTime.Now;
         lastScheduleTime = DateTime.Now;
-        Console.WriteLine($"[主动事件增强] 挂件催一下：[{CharacterName}] 下次自主活跃已置为现在");
     }
 
-    /// <summary>设置该角色的倒计时胶囊显示/隐藏（挂件详情卡与设置页开关共用同一状态，立即生效并落盘）</summary>
     public void SetOverlayVisible(bool visible)
     {
         if (Configuration.ShowCountdownOverlay == visible)
             return;
         Configuration.ShowCountdownOverlay = visible;
         SaveConfig();
-        Console.WriteLine($"[主动事件增强] 挂件：[{CharacterName}] 倒计时胶囊已{(visible ? "显示" : "隐藏")}");
     }
 
-    /// <summary>设置胶囊自由位置（null=归位编组）。随角色配置持久化，重启 Alife 保留。</summary>
     public void SetOverlayPillPosition(double? x, double? y)
     {
         Configuration.OverlayPillX = x;
         Configuration.OverlayPillY = y;
         SaveConfig();
-        Console.WriteLine($"[主动事件增强] 挂件位置已保存：[{CharacterName}] " + (x == null ? "归位" : $"({x:0},{y:0})"));
     }
 
-    /// <summary>设置胶囊显示模式：true=显示下次活跃时刻，false=显示剩余倒计时。随角色配置持久化。</summary>
     public void SetOverlayClockMode(bool clockMode)
     {
         if (Configuration.OverlayClockMode == clockMode)
@@ -269,34 +244,85 @@ public class SystemEventBoostService(
         SaveConfig();
     }
 
-    /// <summary>挂件上点击胶囊：在「剩余倒计时 / 时刻」之间切换</summary>
     public void ToggleOverlayClockMode() => SetOverlayClockMode(Configuration.OverlayClockMode == false);
 
-    /// <summary>构建挂件展示快照（时间用 epoch 毫秒，挂件端只做差值，不受时钟同步影响）</summary>
-    public OverlayCharSnapshot BuildOverlaySnapshot() => new()
+    public OverlayCharSnapshot BuildOverlaySnapshot()
     {
-        Name = CharacterName,
-        StateCode = OverlayStateCode,
-        StateText = ActivityStatus,
-        NextMs = new DateTimeOffset(NextActivityTime).ToUnixTimeMilliseconds(),
-        IntervalStartMs = new DateTimeOffset(lastScheduleTime).ToUnixTimeMilliseconds(),
-        IntervalEndMs = new DateTimeOffset(NextActivityTime).ToUnixTimeMilliseconds(),
-        SleepEndMs = SleepEndTime == null ? null : new DateTimeOffset(SleepEndTime.Value).ToUnixTimeMilliseconds(),
-        SleepAwaitingUser = SleepAwaitingUser,
-        WorkStep = CurrentWorkStep,
-        WorkTotal = TotalWorkSteps,
-        WorkTask = CurrentWorkTask,
-        AwakeMs = AwakeTime == null ? null : new DateTimeOffset(AwakeTime.Value).ToUnixTimeMilliseconds(),
-        TickAgeSeconds = TickAgeSeconds,
-        ShowRing = Configuration.OverlayShowRing,
-        ShowCharName = Configuration.OverlayShowCharName,
-        ClockMode = Configuration.OverlayClockMode,
-        ScalePercent = Configuration.OverlayScalePercent,
-        OpacityPercent = Configuration.OverlayOpacityPercent,
-        AvoidOtherWidgets = Configuration.OverlayAvoidOtherWidgets,
-        FreeX = Configuration.OverlayPillX,
-        FreeY = Configuration.OverlayPillY,
-    };
+        bool showTb = Configuration.MasterTrackBMode && Configuration.TrackBEnabled && Configuration.TrackBShowInOverlay;
+        long? tbNextMs = (showTb && TrackBNextActivityTime != null)
+            ? new DateTimeOffset(TrackBNextActivityTime.Value).ToUnixTimeMilliseconds()
+            : null;
+        long? tbAlertMs = (Configuration.MasterTrackBMode && Configuration.TrackBShowInOverlay && trackBAlertUntil != null && trackBAlertUntil.Value > DateTime.Now)
+            ? new DateTimeOffset(trackBAlertUntil.Value).ToUnixTimeMilliseconds()
+            : null;
+
+        int bbCount = 0;
+        string? bbLeadId = null;
+        string? bbLeadTask = null;
+        int bbCurRound = 0;
+        int bbMaxRounds = 0;
+        long? bbNextMs = null;
+
+        if (Configuration.MasterBombardMode && Configuration.BombardShowInOverlay)
+        {
+            lock (bombardLock)
+            {
+                var active = bombardTasks
+                    .Where(t => t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending)
+                    .OrderBy(t => t.NextTriggerAt)
+                    .ToList();
+                bbCount = active.Count;
+                if (active.Count > 0)
+                {
+                    var lead = active[0];
+                    bbLeadId = lead.Id;
+                    bbLeadTask = lead.TaskName;
+                    bbCurRound = lead.CurrentRound;
+                    bbMaxRounds = lead.MaxRounds;
+                    bbNextMs = new DateTimeOffset(lead.NextTriggerAt).ToUnixTimeMilliseconds();
+                }
+            }
+        }
+
+        return new()
+        {
+            Name = CharacterName,
+            StateCode = OverlayStateCode,
+            StateText = ActivityStatus,
+            NextMs = new DateTimeOffset(NextActivityTime).ToUnixTimeMilliseconds(),
+            IntervalStartMs = new DateTimeOffset(lastScheduleTime).ToUnixTimeMilliseconds(),
+            IntervalEndMs = new DateTimeOffset(NextActivityTime).ToUnixTimeMilliseconds(),
+            SleepEndMs = SleepEndTime == null ? null : new DateTimeOffset(SleepEndTime.Value).ToUnixTimeMilliseconds(),
+            SleepAwaitingUser = SleepAwaitingUser,
+            WorkStep = CurrentWorkStep,
+            WorkTotal = TotalWorkSteps,
+            WorkTask = CurrentWorkTask,
+            AwakeMs = AwakeTime == null ? null : new DateTimeOffset(AwakeTime.Value).ToUnixTimeMilliseconds(),
+            TickAgeSeconds = TickAgeSeconds,
+            ShowRing = Configuration.OverlayShowRing,
+            ShowCharName = Configuration.OverlayShowCharName,
+            ClockMode = Configuration.OverlayClockMode,
+            ScalePercent = Configuration.OverlayScalePercent,
+            OpacityPercent = Configuration.OverlayOpacityPercent,
+            AvoidOtherWidgets = Configuration.OverlayAvoidOtherWidgets,
+            FreeX = Configuration.OverlayPillX,
+            FreeY = Configuration.OverlayPillY,
+            TrackBNextMs = tbNextMs,
+            TrackBTask = string.IsNullOrWhiteSpace(CurrentTrackBTask) ? Configuration.TrackBTaskName : CurrentTrackBTask,
+            TrackBSourceLabel = CurrentTrackBSourceLabel,
+            TrackBMode = CurrentTrackBMode,
+            TrackBTriggeredCount = TrackBTriggeredCount,
+            TrackBMaxTimes = CurrentTrackBMaxTimes,
+            TrackBAlertUntilMs = tbAlertMs,
+            TrackBToastText = trackBToastText,
+            BombardActiveCount = bbCount,
+            BombardLeadId = bbLeadId,
+            BombardLeadTask = bbLeadTask,
+            BombardCurrentRound = bbCurRound,
+            BombardMaxRounds = bbMaxRounds,
+            BombardNextMs = bbNextMs,
+        };
+    }
 
     #endregion
 
@@ -304,7 +330,6 @@ public class SystemEventBoostService(
 
     protected override Task OnAwake()
     {
-        //热重载时同一实例可能被重复 Awake（实测可相隔数秒两次），事件绑定做幂等保护
         if (handlersBound == false)
         {
             ChatBot.ChatSent += OnChatSent;
@@ -313,8 +338,6 @@ public class SystemEventBoostService(
             ChatBot.ChatFinishedAsync += OnChatFinishedAsync;
             handlersBound = true;
         }
-
-        //挂件注册放在唤醒阶段（OnAwake 早于 OnStart，且重载插件后能立刻重新注册）
         lastUserInteractionTime = DateTime.Now;
         nextActivityTime = DateTime.Now;
         lastScheduleTime = DateTime.Now;
@@ -331,106 +354,12 @@ public class SystemEventBoostService(
         lastTickTime = DateTime.Now;
         awakeReminderTime = null;
 
-        //按模式总开关过滤可用函数：关闭的模式不暴露给 AI
-        bool officialTimedTask = OfficialTimedTaskEnabled;
-        var enabledFunctions = new XmlHandler(this).Functions
-            .Where(f => IsModeFunctionAllowed(f.Name))
-            //官方 5.x 拆出了「定时任务」插件（Alife.Function.TimedTask），同样提供 <Awake>/<Await>。
-            //XmlFunctionCaller 对同名函数会依次执行所有处理器，两边都注册会导致双倍报点/重复计时，
-            //所以检测到官方插件启用时让出这两个函数，由官方实现负责。
-            .Where(f => officialTimedTask == false
-                || (string.Equals(f.Name, "Awake", StringComparison.OrdinalIgnoreCase) == false
-                    && string.Equals(f.Name, "Await", StringComparison.OrdinalIgnoreCase) == false))
-            .ToList();
-        if (officialTimedTask)
-            Console.WriteLine($"[主动事件增强] 检测到官方「定时任务」插件已启用：[{CharacterName}] 本插件的 <Awake>/<Await> 不再注册（避免同名函数重复执行）");
-        if (OfficialSystemEventEnabled)
-            Console.WriteLine($"[主动事件增强] 警告：官方「主动事件」插件同时启用：[{CharacterName}] 会出现双套周期报点，且系统事件接口被官方占用，建议只在角色模块里启用本插件");
+        LoadTrackBState();
+        LoadBombardState();
+        SetupXmlHandlersAndPrompts();
 
-        //核心硬规则（常时注入）：总纲 + 触发词速查，按总开关过滤
-        StringBuilder hard = new();
-        hard.AppendLine("你拥有「主动事件增强」能力：可自主创建定时任务、切换报点模式、调整活跃节奏、开关陪伴模式，并进入「工作模式」像专业 Agent 一样执行任务。");
-        hard.AppendLine("当主人用自然语言表达需求时，主动调用本服务对应函数响应。触发词速查（仅列已开启模式）：");
-        if (Configuration.MasterGameMode)
-            hard.AppendLine("- 「进入游戏模式/陪我打游戏」→ 游戏陪伴");
-        if (Configuration.MasterSleepMode)
-            hard.AppendLine("- 「我要睡觉了/晚安/明天X点叫我」→ 睡眠");
-        if (Configuration.MasterDndMode)
-            hard.AppendLine("- 「别吵我/勿扰/安静点」→ 勿扰");
-        if (Configuration.MasterCuteMode)
-            hard.AppendLine("- 「开启撒娇」→ 撒娇");
-        if (Configuration.MasterWorkMode)
-            hard.AppendLine("- 明确工作任务（写代码/改文件/跑脚本/查资料/多步任务）→ 进入工作模式 <EnterWorkMode/>：先 <plan> 计划，每步 <WorkStepDone/> 推进，全部完成再汇报。不要跳过工作模式零散执行。");
-        string hardRules = hard.ToString();
-
-        //详细规则：只放「函数文档里没有的全局行为规则」，按总开关过滤，避免与函数 Description 重复
-        StringBuilder detail = new();
-        if (Configuration.MasterScheduledTask)
-            detail.AppendLine("- 定时任务：循环任务按「每天/每周几 + 时分」触发；临时任务按「N分钟后」触发一次，触发后由系统自动删除，不需要你手动清理");
-        if (Configuration.MasterWorkMode || Configuration.MasterSleepMode || Configuration.MasterDndMode || Configuration.MasterPeakMode || Configuration.MasterGameMode || Configuration.MasterCuteMode)
-            detail.AppendLine("- 模式优先级：工作模式 > 睡眠 > 勿扰 > 峰谷 > 游戏陪伴 > 撒娇；工作/睡眠期间不进行其他主动报点");
-        if (Configuration.MasterSleepMode)
-            detail.AppendLine("- 睡眠：到设定时间会自动睡醒（无需主人叫醒）；睡眠期间主人先发消息则直接视为醒来的那一轮，睡醒提示会并入主人消息；"
-                + "开启「群聊静默」后睡眠期间群聊消息被替换为占位，AI 不回复、不打扰");
-        if (officialTimedTask)
-            detail.AppendLine("- 定时报时/等待由官方「定时任务」插件提供，本插件不再重复提供 <Awake>/<Await>；日常提醒请用本插件的 <CreateScheduledTask>/<CreateOneTimeTask>");
-        if (Configuration.MasterDndMode)
-            detail.AppendLine("- 勿扰：自主活动但禁止 speak/qchat 等打扰标签，可按「允许做的事」清单自娱自乐");
-        if (Configuration.MasterPeakMode)
-            detail.AppendLine("- 峰谷：高峰时段（默认北京时间 9-12/14-18、周一至周五）自动暂停自主活跃，空闲时段恢复；"
-                + "法定节假日（如国庆/春节假期）全天豁免、不抑制自主活跃（此时按谷价计费更划算）");
-        if (Configuration.MasterReportMode)
-            detail.AppendLine("- 报点模式：可创建多个自定义报点模式；每个模式可单独开启「独立活跃机制」使用自己的报点间隔，切换模式即切换报点节奏与提示词");
-        if (Configuration.MasterCuteMode)
-            detail.AppendLine("- 撒娇：长时间无互动会自动拉长活跃间隔，避免频繁空转烧 token");
-        if (Configuration.MasterWorkMode)
-            detail.AppendLine("- 工作模式：逐步执行时配合 <python/> <process/> <file/> <browser/> <smartwebsearch/> <skill/> <AlifeMcp/> 完成实际任务；卡住时用 <SkipWorkStep/> 跳过");
-        string detailedRules = detail.ToString();
-
-        string implicitNote = Configuration.ImplicitInjection
-            ? "\n- 隐式注入已开启：需要调用本服务函数前，先调用 <systemeventboost/> 加载完整函数说明。"
-            : "";
-
-        XmlHandler xmlHandler = new("SystemEventBoost") {
-            Description = "主动事件增强：定时任务、报点模式切换、游戏陪伴/睡眠/勿扰/撒娇等自主活动控制。",
-            Explanation = Configuration.ImplicitInjection ? detailedRules : null,
-            Functions = enabledFunctions,
-        };
-        functionService.RegisterHandler(xmlHandler,
-            Configuration.ImplicitInjection ? DocumentMode.Implicit : DocumentMode.Explicit,
-            DestroyCancellationToken);
-
-        //注册 plan 占位标签：仅工作模式开启时注册，避免 XmlFunctionCaller 报"环境中没有<plan/>"。
-        if (Configuration.MasterWorkMode)
         {
-            XmlHandler planHandler = new("SystemEventBoostPlan");
-            planHandler.Functions.Add(new XmlFunction {
-                Name = "plan",
-                Mode = FunctionMode.Content,
-                ContentName = "Content",
-                Invoker = (_, _) => Task.CompletedTask,
-            });
-            functionService.RegisterHandlerWithoutDocument(planHandler, DestroyCancellationToken);
-        }
-
-        //对齐官方 5.x 的「闲时行动建议预注入」：开启时把报点提示词一次性注入系统提示词（省 token），
-        //报点消息里只写「请参考【闲时行动建议】」；关闭时按旧行为在每次报点内联提示词。
-        //自定义报点模式的提示词随模式切换，始终内联，不在这里预注入。
-        reportPromptPreInjected = Configuration.UpdatePromptPreInject
-            && string.IsNullOrWhiteSpace(Configuration.UpdatePrompt) == false;
-        string reportPromptInjection = reportPromptPreInjected
-            ? $"\n\n【闲时行动建议】\n{Configuration.UpdatePrompt}"
-            : "";
-
-        if (Configuration.ImplicitInjection)
-            interactor.Prompt(hardRules + implicitNote + reportPromptInjection);
-        else
-            interactor.Prompt(hardRules + detailedRules + reportPromptInjection);
-
-        //发送系统启动消息（继承官方行为）
-        {
-            OccupationMarker? occupationMarker = ChatBot.LanguageModel.GetThinkingRequester().Rent("程序启动");
-
+            OccupationMarker? occupationMarker = ChatBot.LanguageModel.GetThinkingRequester()?.Rent("程序启动");
             if (ChatBot.ChatHistory.All(content => content.Role != AuthorRole.Assistant))
             {
                 interactor.ChatAsync("""
@@ -447,39 +376,130 @@ public class SystemEventBoostService(
             }
         }
 
-        //对话面板倒计时挂件已在 OnAwake 注册（不依赖框架更新循环）
-
-        //节假日表在线校准（可选开关，默认关闭；失败静默忽略，不影响离线使用）
         TryAutoFetchHolidays();
-
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 框架更新循环回调（5.x 为 ChatActivity.StartTimer，约 0.3s 一跳）：周期工作（睡眠判定 / 报点 / 定时任务 / Awake / 工作模式）都在这里推进。
-    /// 5.0.0 起不再自建循环：Alife.Client 5.x 会把容器遍历与增删串行化，循环中断的根因消除；
-    /// 这里只记录时间戳，供挂件/配置页在长时间收不到回调时给出只读告警。
-    /// </summary>
+    void SetupXmlHandlersAndPrompts()
+    {
+        bool officialTimedTask = OfficialTimedTaskEnabled;
+        var enabledFunctions = new XmlHandler(this).Functions
+            .Where(f => IsModeFunctionAllowed(f.Name))
+            .Where(f => officialTimedTask == false
+                || (string.Equals(f.Name, "Awake", StringComparison.OrdinalIgnoreCase) == false
+                    && string.Equals(f.Name, "Await", StringComparison.OrdinalIgnoreCase) == false))
+            .ToList();
+
+        if (officialTimedTask)
+            Console.WriteLine($"[主动事件增强] 检测到官方「定时任务」插件已启用：[{CharacterName}] 本插件的 <Awake>/<Await> 不再注册");
+        if (OfficialSystemEventEnabled)
+            Console.WriteLine($"[主动事件增强] 警告：官方「主动事件」插件同时启用：[{CharacterName}] 建议只启用本插件");
+
+        StringBuilder hard = new();
+        hard.AppendLine("你拥有「主动事件增强」能力：可自主创建定时任务、灵活计时报点模式、第二主轨并行任务（Track B 自建/多开）、连环催办轰炸、专注学习与陪伴模式，并进入「工作模式」像专业 Agent 一样执行任务。");
+        hard.AppendLine("当主人用自然语言表达需求时，主动调用本服务对应函数响应。触发词速查（仅列已开启模式）：");
+        if (Configuration.MasterStudyMode)
+            hard.AppendLine("- 「进入学习模式/开始学习/督导我学习」→ <EnterStudyMode/>（45+10黄金节律与专注阶梯退避）");
+        if (Configuration.MasterTrackBMode)
+            hard.AppendLine("- 「开启第二事件/第二主轨/多开模式/提醒喝水」→ <StartTrackB/> / <SwitchTrackBTask/>（自建或直接多开主报点/学习模式）");
+        if (Configuration.MasterBombardMode)
+            hard.AppendLine("- 「连续轰炸催办/一直催到回复」→ <StartBombard/>（高频连环催办，达升级轮数同时直推QQ+桌宠）");
+        if (Configuration.MasterGameMode)
+            hard.AppendLine("- 「进入游戏模式/陪我打游戏」→ 游戏陪伴");
+        if (Configuration.MasterSleepMode)
+            hard.AppendLine("- 「我要睡觉了/晚安/明天X点叫我」→ 睡眠");
+        if (Configuration.MasterDndMode)
+            hard.AppendLine("- 「别吵我/勿扰/安静点」→ 勿扰");
+        if (Configuration.MasterCuteMode)
+            hard.AppendLine("- 「开启撒娇」→ 撒娇");
+        if (Configuration.MasterWorkMode)
+            hard.AppendLine("- 明确工作任务（写代码/改文件/跑脚本/查资料/多步任务）→ 进入工作模式 <EnterWorkMode/>：先 <plan> 计划，每步 <WorkStepDone/> 推进，全部完成再汇报。不要跳过工作模式零散执行。");
+        string hardRules = hard.ToString();
+
+        StringBuilder detail = new();
+        if (Configuration.MasterScheduledTask)
+            detail.AppendLine("- 定时任务：循环任务按「每天/每周几 + 时分」触发；临时任务按「N分钟后」触发一次，触发后自动删除");
+        detail.AppendLine("- 模式优先级：工作模式 > 睡眠 > 专注学习 > 峰谷 > 游戏陪伴 > 撒娇/勿扰");
+        if (Configuration.MasterStudyMode)
+            detail.AppendLine("- 学习模式：45分钟专注+10分钟放风，专注阶梯退避，抓包分心调用 <ResetStudyFocus/> 清零紧逼，放风阶段豁免清零");
+        if (Configuration.MasterSleepMode)
+            detail.AppendLine("- 睡眠：到点自动睡醒；睡眠期间主人先发消息则直接醒来；开启「群聊静默」后睡眠期间群聊不回复、不打扰");
+        if (officialTimedTask)
+            detail.AppendLine("- 定时报时/等待由官方「定时任务」插件提供；日常提醒请用本插件的 <CreateScheduledTask>/<CreateOneTimeTask>");
+        if (Configuration.MasterDndMode)
+            detail.AppendLine("- 勿扰：自主活动但禁止 speak/qchat 等打扰标签，可按允许清单自娱自乐");
+        if (Configuration.MasterPeakMode)
+            detail.AppendLine("- 峰谷：高峰时段（默认北京时间9-12/14-18，周一至周五；节假日自动豁免）自动暂停自主活跃，空闲恢复");
+        if (Configuration.MasterReportMode)
+            detail.AppendLine("- 报点模式：支持指数退避/固定间隔/线性递增/自定义逗号序列/定点时刻表 5 种计时策略，及活跃时段窗与互动免重置开关");
+        if (Configuration.MasterTrackBMode)
+            detail.AppendLine("- 第二主轨（Track B）：完全对称自建任务库（CreateTrackBTask/SwitchTrackBTask/StartTrackB），支持一键多开主任务任意模式（如「默认」「学习模式」或自定义报点模式），并支持 Silent/Bubble/QQ/Poke 派发与持久化");
+        if (Configuration.MasterBombardMode)
+            detail.AppendLine("- 连环催办轰炸：StartBombard 按固定短间隔强催，达到 escalateRound 自动叠加 QQ 私聊与桌宠强提示，StopBombard/ClearAllBombard 终止");
+        if (Configuration.MasterCuteMode)
+            detail.AppendLine("- 撒娇：长时间无互动自动拉长间隔，避免空转烧 token");
+        if (Configuration.MasterWorkMode)
+            detail.AppendLine("- 工作模式：逐步执行时配合 Python、ProcessService、FileService、BrowserService、DeveloperTools、SkillService、BlackBoxSuiteModule 完成实际任务；卡住时用 <SkipWorkStep/> 跳过");
+        string detailedRules = detail.ToString();
+
+        string implicitNote = Configuration.ImplicitInjection
+            ? "\n- 隐式注入已开启：需要调用本服务函数前，先调用 <systemeventboost/> 加载完整函数说明。"
+            : "";
+
+        XmlHandler xmlHandler = new("SystemEventBoost")
+        {
+            Description = "主动事件增强：定时任务、灵活计时报点、Track B第二主轨（自建/多开）、学习模式、连环催办与工作/陪伴模式控制。",
+            Explanation = Configuration.ImplicitInjection ? detailedRules : null,
+            Functions = enabledFunctions,
+        };
+        functionService.RegisterHandler(xmlHandler,
+            Configuration.ImplicitInjection ? DocumentMode.Implicit : DocumentMode.Explicit,
+            DestroyCancellationToken);
+
+        if (Configuration.MasterWorkMode)
+        {
+            XmlHandler planHandler = new("SystemEventBoostPlan");
+            planHandler.Functions.Add(new XmlFunction
+            {
+                Name = "plan",
+                Mode = FunctionMode.Content,
+                ContentName = "Content",
+                Invoker = (_, _) => Task.CompletedTask,
+            });
+            functionService.RegisterHandlerWithoutDocument(planHandler, DestroyCancellationToken);
+        }
+
+        reportPromptPreInjected = Configuration.UpdatePromptPreInject
+            && string.IsNullOrWhiteSpace(Configuration.UpdatePrompt) == false;
+        string reportPromptInjection = reportPromptPreInjected
+            ? $"\n\n【闲时行动建议】\n{Configuration.UpdatePrompt}"
+            : "";
+
+        if (Configuration.ImplicitInjection)
+            interactor.Prompt(hardRules + implicitNote + reportPromptInjection);
+        else
+            interactor.Prompt(hardRules + detailedRules + reportPromptInjection);
+    }
+
     protected override Task OnUpdate()
     {
         lastTickTime = DateTime.Now;
-        //睡醒判定必须放在最前面：不受工作模式/下次活跃时刻/峰谷抑制影响，到点必定清睡眠状态并排一轮醒来报点
         TickSleep();
         TickWorkMode();
         TickAwakeReminder();
         TickScheduledTasks();
+        TickBombard();
+        TickTrackB();
         TickActivity();
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 框架 5.x 生命周期：OnEnd 在角色活动停止前调用（此时各模块仍正常工作），
-    /// 官方模块的告别消息也在这里发；事件退订/挂件注销仍留在 OnDestroy。
-    /// </summary>
     protected override async Task OnEnd()
     {
         try
         {
+            SaveTrackBState();
+            SaveBombardState();
             await interactor.ChatAsync($"程序关闭中。{Configuration.DestroyPrompt}");
         }
         catch (Exception ex)
@@ -498,23 +518,14 @@ public class SystemEventBoostService(
             ChatBot.ChatFinishedAsync -= OnChatFinishedAsync;
             handlersBound = false;
         }
-
         CountdownOverlayManager.Unregister(this);
         return Task.CompletedTask;
     }
 
     #endregion
 
-    #region 系统事件接口（替代官方「主动事件」插件）
+    #region 系统事件接口（ISystemEventService）
 
-    /// <summary>
-    /// Alife.Function.SystemEvent 的 <see cref="ISystemEventService"/> 实现：
-    /// QQ 插件（v4.4.0+）在收到群聊消息、以及非主人的私聊消息时调用它，用于重置周期报点倒计时。
-    /// 语义与官方实现一致（清零连续触发次数并重新计时），另外：
-    /// - 睡眠中不重置（避免群消息打断睡眠，与官方"睡眠绝对压制"的定位一致）；
-    /// - 遵循本插件的「群聊消息重置倒计时」开关（关闭时群聊/他人私聊不打断自主活跃节奏）；
-    /// - 与 <see cref="OnChatSent"/> 的文本兜底识别共享 800ms 去重窗口，两条路径不会互相叠加。
-    /// </summary>
     public void ResetTimer()
     {
         if (IsSleeping)
@@ -522,13 +533,17 @@ public class SystemEventBoostService(
         if (Configuration.ResetCountdownOnGroupMessage == false)
             return;
         if (lastTimerResetTime != default && (DateTime.Now - lastTimerResetTime).TotalMilliseconds < 800)
-            return;   //QQ 插件事件与文本兜底识别会先后各触发一次，这里去重
+            return;
 
         lastTimerResetTime = DateTime.Now;
         lastResetSource = "群聊/私聊消息（QQ 插件）";
-        continuousTimerCount = 0;
         lastUserInteractionTime = DateTime.Now;
-        NextActivity();
+        if (ShouldResetOnInteraction())
+        {
+            continuousTimerCount = 0;
+            NextActivity();
+        }
+        HandleTrackBInteractionReset();
     }
 
     #endregion
@@ -543,28 +558,26 @@ public class SystemEventBoostService(
         bool isPoke = message.Contains(ChatBot.PokeMessageTag);
         bool isGroup = IsGroupPokeMessage(message);
 
-        //系统报点 / 被睡眠静默的群聊消息：不视为真实互动
         if (isPoke && !isGroup)
             return;
         if (isSilencedGroup)
             return;
 
-        //群聊消息：是否重置周期报点由开关控制（默认开启；睡眠中不重置，避免群消息打断睡眠）。
-        //注意：QQ 插件 v4.4.0 起会通过 ISystemEventService.ResetTimer 直接通知本插件，
-        //这里的文本识别只作为"QQ 插件版本较旧 / 消息来自其它渠道"时的兜底，两条路径由 800ms 窗口去重。
         if (isGroup)
         {
             ResetTimer();
             return;
         }
 
-        //真实用户消息（主人对话）：重置周期报点 + 记录互动 + 结束睡眠
-        //睡醒提示已在 OnChatSend 阶段并入这条用户消息，这里只清状态，不再额外 Poke 一轮。
-        continuousTimerCount = 0;
         lastUserInteractionTime = DateTime.Now;
         lastResetSource = "主人对话";
         lastTimerResetTime = DateTime.Now;
-        NextActivity();
+        if (ShouldResetOnInteraction() && Configuration.ResetCountdownOnUserMessage)
+        {
+            continuousTimerCount = 0;
+            NextActivity();
+        }
+        HandleTrackBInteractionReset();
 
         if (IsSleeping || sleepWakePending)
         {
@@ -573,46 +586,34 @@ public class SystemEventBoostService(
         }
     }
 
-    /// <summary>
-    /// 用户消息过滤器（框架 ChatBot.ChatSend，5.x 起提供）。在这里做两件事：
-    /// 1. 睡眠期间的群聊消息替换为静默占位；
-    /// 2. 睡眠期间主人先发消息 / 到点睡醒的提示尚未发出时，把「睡醒」提示直接追加到这条消息，
-    ///    让 AI 在本轮就知道自己已经醒了，避免回复完再补一条"已睡醒"（多一轮提醒、也很不自然）。
-    /// </summary>
     string OnChatSend(string message)
     {
-        //睡眠模式：将群聊消息改写为静默占位，强约束 AI 不回复
         if (IsSleeping && Configuration.SleepSilentGroup && IsGroupPokeMessage(message))
         {
             groupSilenceFlag = true;
             return Configuration.SleepGroupSilencePrompt;
         }
 
-        //系统推送（报点/定时任务等）不算主人消息，不并入睡醒提示
         if (message.Contains(ChatBot.PokeMessageTag))
             return message;
 
         string wakePrompt = Configuration.SleepWakePrompt;
         bool alreadyAttached = string.IsNullOrWhiteSpace(wakePrompt) == false && message.Contains(wakePrompt);
 
-        //到点自动睡醒的提示还没发出（报点被高峰抑制/与 AI 活动碰撞延后），主人先开口：并入这条消息
         if (sleepWakePending && alreadyAttached == false)
         {
             sleepWakePending = false;
             EndSleepState();
-            Console.WriteLine($"[主动事件增强] 睡醒提示已并入主人消息（本轮）：[{CharacterName}]");
             return AppendWakePrompt(message, wakePrompt);
         }
 
         if (alreadyAttached)
             sleepWakePending = false;
 
-        //睡眠中主人先发消息：直接视为醒来的那一轮，睡眠状态立即结束，提示并入本条消息
         if (IsSleeping)
         {
             EndSleepState();
             sleepWakePending = false;
-            Console.WriteLine($"[主动事件增强] 睡眠中收到主人消息，已在本轮睡醒：[{CharacterName}]");
             return AppendWakePrompt(message, wakePrompt);
         }
 
@@ -628,11 +629,9 @@ public class SystemEventBoostService(
 
     void OnChatReceived(string content)
     {
-        //工作模式规划阶段：收集 AI 输出的计划文本
         if (workPhase == WorkPhase.Planning)
         {
             workPlanBuffer.Append(content);
-            //提前检测到 </plan> 立即解析，不必等对话结束
             if (workPlanBuffer.ToString().Contains("</plan>", StringComparison.OrdinalIgnoreCase))
             {
                 TryParsePlan(workPlanBuffer.ToString());
@@ -643,7 +642,6 @@ public class SystemEventBoostService(
 
     Task OnChatFinishedAsync(ChatContext chatContext)
     {
-        //对话结束：若仍在规划阶段，尝试解析（兼容未使用 </plan> 标签的情况）
         if (workPhase == WorkPhase.Planning)
         {
             TryParsePlan(workPlanBuffer.ToString());
@@ -664,7 +662,6 @@ public class SystemEventBoostService(
         switch (workPhase)
         {
             case WorkPhase.Planning:
-                //规划超时：提醒 AI 重新输出计划
                 if ((DateTime.Now - workPhaseStartTime).TotalSeconds > Configuration.WorkPlanTimeoutSeconds)
                 {
                     workPhaseStartTime = DateTime.Now;
@@ -678,7 +675,6 @@ public class SystemEventBoostService(
                     FinishWorkMode(autoReport: Configuration.WorkAutoReport);
                     return;
                 }
-                //单步超时：提醒 AI 报告进度或跳过
                 if ((DateTime.Now - workStepStartTime).TotalSeconds > Configuration.WorkStepTimeoutSeconds)
                 {
                     workStepStartTime = DateTime.Now;
@@ -689,77 +685,38 @@ public class SystemEventBoostService(
         }
     }
 
-    /// <summary>进入工作模式：设定任务，进入规划阶段</summary>
-    void EnterWorkModeInternal(string task)
-    {
-        workTask = task.Trim();
-        workSteps.Clear();
-        workCurrentIndex = -1;
-        workPlanBuffer.Clear();
-        workSessionTaskIds.Clear();
-        workPhase = WorkPhase.Planning;
-        workPhaseStartTime = DateTime.Now;
-        nextActivityTime = DateTime.Now.AddSeconds(10);
-
-        Console.WriteLine($"[工作模式] 进入工作模式，任务：{workTask}");
-
-        interactor.Poke($"""
-            (工作模式已启动。任务：{workTask})
-
-            请先输出你的执行计划，要求：
-            - 用 <plan> 标签包裹，每行一个步骤，编号列表，例如：
-            <plan>
-            1. 分析任务需求，明确目标
-            2. 拆解为可执行的子任务并选择合适工具
-            3. 逐步执行并验证结果
-            4. 汇总汇报完成情况
-            </plan>
-            - 步骤要具体、可执行、数量适中（{Configuration.WorkMaxSteps} 步以内）
-            - 输出计划后系统会自动引导你逐步执行，每步完成后调用 <{nameof(WorkStepDone)}/> 进入下一步
-
-            可用工具：{Configuration.WorkInjectedTools}
-            """);
-    }
-
-    /// <summary>解析 AI 输出的计划，成功后进入执行阶段</summary>
     void TryParsePlan(string output)
     {
         if (workPhase != WorkPhase.Planning)
             return;
-
-        List<string> steps = ParsePlan(output);
-        if (steps.Count == 0)
-        {
-            //没解析到步骤，保持规划阶段等下一轮（超时由 TickWorkMode 处理）
-            workPlanBuffer.Clear();
+        List<string> lines = ParsePlan(output);
+        if (lines.Count == 0)
             return;
+
+        workSteps.Clear();
+        int max = Math.Max(1, Configuration.WorkMaxSteps);
+        foreach (string desc in lines.Take(max))
+        {
+            workSteps.Add(new WorkStep
+            {
+                Index = workSteps.Count + 1,
+                Description = desc,
+                Status = WorkStepStatus.Pending,
+            });
         }
-
-        //限制最大步骤数
-        if (steps.Count > Configuration.WorkMaxSteps)
-            steps = steps.Take(Configuration.WorkMaxSteps).ToList();
-
-        workSteps = steps.Select((desc, i) => new WorkStep { Index = i + 1, Description = desc }).ToList();
-        workCurrentIndex = -1;
         workPhase = WorkPhase.Executing;
+        workCurrentIndex = -1;
         workPhaseStartTime = DateTime.Now;
-
-        Console.WriteLine($"[工作模式] 计划解析成功，共 {workSteps.Count} 步：{string.Join(" | ", workSteps.Select(s => s.Description))}");
-
         interactor.Poke($"(已解析计划，共 {workSteps.Count} 步，开始逐步执行)");
         AdvanceWorkStep();
     }
 
-    /// <summary>把 AI 输出的自然语言计划解析为步骤列表</summary>
     static List<string> ParsePlan(string output)
     {
         if (string.IsNullOrWhiteSpace(output))
             return [];
-
         var result = new List<string>();
         string body = output;
-
-        //优先提取 <plan>...</plan> 块
         int planStart = body.IndexOf("<plan>", StringComparison.OrdinalIgnoreCase);
         int planEnd = body.IndexOf("</plan>", StringComparison.OrdinalIgnoreCase);
         if (planStart >= 0 && planEnd > planStart)
@@ -770,8 +727,6 @@ public class SystemEventBoostService(
             string line = rawLine.Trim();
             if (line.Length == 0)
                 continue;
-
-            //只把以编号/项目符号开头的行视为步骤，忽略 AI 的引导语等普通文本
             var m = System.Text.RegularExpressions.Regex.Match(line, @"^\s*(\d+[\.、\)\]\-]|[>\-•*])\s*(.*)$");
             if (!m.Success)
                 continue;
@@ -782,13 +737,10 @@ public class SystemEventBoostService(
         return result;
     }
 
-    /// <summary>推进到下一步（完成当前步后调用）</summary>
     void AdvanceWorkStep()
     {
         if (workPhase != WorkPhase.Executing)
             return;
-
-        //找下一个未完成的步骤
         int next = -1;
         for (int i = workCurrentIndex + 1; i < workSteps.Count; i++)
         {
@@ -798,21 +750,17 @@ public class SystemEventBoostService(
                 break;
             }
         }
-
         if (next == -1)
         {
             FinishWorkMode(autoReport: Configuration.WorkAutoReport);
             return;
         }
-
         workCurrentIndex = next;
         var step = workSteps[next];
         step.Status = WorkStepStatus.Executing;
         step.StartedAt = DateTime.Now;
         workStepStartTime = DateTime.Now;
         nextActivityTime = DateTime.Now.AddSeconds(5);
-
-        Console.WriteLine($"[工作模式] 步骤 {step.Index}/{workSteps.Count}：{step.Description}");
 
         interactor.Poke($"""
             [工作模式] 步骤 {step.Index}/{workSteps.Count}：{step.Description}
@@ -821,7 +769,6 @@ public class SystemEventBoostService(
             """);
     }
 
-    /// <summary>AI 标记当前步骤完成</summary>
     void CompleteCurrentStep()
     {
         if (workPhase != WorkPhase.Executing)
@@ -831,7 +778,6 @@ public class SystemEventBoostService(
         AdvanceWorkStep();
     }
 
-    /// <summary>跳过当前步骤</summary>
     void SkipCurrentStep()
     {
         if (workPhase != WorkPhase.Executing)
@@ -841,40 +787,28 @@ public class SystemEventBoostService(
         AdvanceWorkStep();
     }
 
-    /// <summary>全部步骤完成/中止，退出工作模式</summary>
     void FinishWorkMode(bool autoReport)
     {
         if (workPhase == WorkPhase.None)
             return;
-
         int total = workSteps.Count;
         int done = workSteps.Count(s => s.Status == WorkStepStatus.Completed);
-        int skipped = workSteps.Count(s => s.Status == WorkStepStatus.Skipped);
         string finishedTask = workTask;
         workPhase = WorkPhase.None;
         workSteps.Clear();
         workCurrentIndex = -1;
         nextActivityTime = DateTime.Now.AddSeconds(5);
-
-        //可选兜底：清理本次工作会话期间创建、且尚未触发的一次性任务（避免残留僵尸任务）
         int cleaned = CleanWorkSessionTasks();
-
-        Console.WriteLine($"[工作模式] 结束，完成 {done} 步，跳过 {skipped} 步，清理会话临时任务 {cleaned} 条");
 
         if (autoReport)
             interactor.Poke($"(工作模式结束：任务「{finishedTask}」已完成 {done}/{total} 步"
                 + $"{(cleaned > 0 ? $"，并清理了 {cleaned} 条本次会话创建的未触发临时任务" : "")}。请向主人简要汇报成果与遗留事项)");
     }
 
-    /// <summary>
-    /// 结束工作会话时清理会话内创建的一次性任务（需开启「结束时清理会话临时任务」开关），返回清理条数。
-    /// 无论开关是否开启都会清空会话记录，避免影响下一次工作会话。
-    /// </summary>
     int CleanWorkSessionTasks()
     {
         if (workSessionTaskIds.Count == 0)
             return 0;
-
         int removed = 0;
         if (Configuration.CleanWorkSessionTasksOnExit)
         {
@@ -895,7 +829,7 @@ public class SystemEventBoostService(
         if (awakeReminderTime == null || DateTime.Now < awakeReminderTime)
             return;
         if (IsSleeping)
-            return;   //睡眠中到点：保留提醒，睡醒后再报（旧版会直接丢弃）
+            return;
         string remark = awakeReminderRemark;
         awakeReminderTime = null;
         awakeReminderRemark = "";
@@ -905,22 +839,18 @@ public class SystemEventBoostService(
     void TickScheduledTasks()
     {
         if (Configuration.MasterScheduledTask == false)
-            return; //定时任务总开关关闭，不触发任何任务
+            return;
 
         bool dirty = false;
-        List<ScheduledTask>? firedOneTime = null; //一次性任务触发后直接从列表移除（不再留禁用僵尸条目）
+        List<ScheduledTask>? firedOneTime = null;
         foreach (ScheduledTask task in Configuration.ScheduledTasks)
         {
-            if (task.Enabled == false)
+            if (task.Enabled == false || IsSleeping)
                 continue;
-            if (IsSleeping)
-                continue; //睡眠绝对压制：不触发任何定时任务
 
             bool due = false;
             if (task.Type == ScheduledTaskType.Recurring)
             {
-                //按"当日计划时刻已到且今天未触发"判断（非精确分钟匹配）：
-                //卡顿/重启错过触发分钟时，30 分钟宽限期内补触发；超宽限视为已过，防止晚启动意外补触发
                 DateTime now = DateTime.Now;
                 string todayKey = now.ToString("yyyyMMdd");
                 if (task.LastTriggerDate != todayKey && task.IsDayMatched(now.DayOfWeek))
@@ -934,14 +864,14 @@ public class SystemEventBoostService(
                     }
                     else if (now >= scheduled.AddMinutes(30))
                     {
-                        task.LastTriggerDate = todayKey; //已超宽限：标记今日已过，避免反复判断与补触发
+                        task.LastTriggerDate = todayKey;
                         dirty = true;
                     }
                 }
             }
             else if (task.TriggerTimeUtc != null && DateTime.UtcNow >= task.TriggerTimeUtc.Value)
             {
-                (firedOneTime ??= []).Add(task); //先收集，循环结束后统一移除（遍历中不能改动集合）
+                (firedOneTime ??= []).Add(task);
                 due = true;
                 dirty = true;
             }
@@ -952,7 +882,6 @@ public class SystemEventBoostService(
                     : $"[定时任务:{task.Name}] {task.Message}");
         }
 
-        //一次性任务：触发即删除（含工作会话记录），避免列表里堆积永远看不到、也删不掉的僵尸条目
         if (firedOneTime != null)
         {
             foreach (ScheduledTask fired in firedOneTime)
@@ -961,65 +890,859 @@ public class SystemEventBoostService(
                 workSessionTaskIds.Remove(fired.Id);
             }
         }
-
-        //触发状态落盘：循环任务的防重标记与一次性任务的删除跨重启生效
         if (dirty)
             SaveConfig();
     }
 
     #endregion
 
-    #region 自主活跃调度（周期/游戏/撒娇/勿扰/峰谷叠加）
+    #region Track B（第二主轨 · 自建任务库 & 多开主任务）
 
-    /// <summary>
-    /// 睡眠到期判定（每个 tick 在一切调度判断之前执行）。
-    /// 旧版把「睡醒提示」放在 TickActivity 的 nextActivityTime 之后、且靠 wasSleeping 状态延后发送：
-    /// 一旦主人在睡眠中先发消息（唤醒并清掉睡眠状态），提示仍会在那一轮对话结束后才补发，表现为多一轮「已睡醒」。
-    /// 现在改为：到点立即清睡眠状态 + 置睡醒待发标记，提示要么随本轮报点发出，要么并入主人消息（见 OnChatSend）。
-    /// </summary>
+    static string NormalizeTrackBMode(string? mode)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+            return "Poke";
+        return mode.Trim().ToLowerInvariant() switch
+        {
+            "silent" or "静默" or "挂件" or "闪烁" or "静默模式" => "Silent",
+            "bubble" or "气泡" or "桌宠" or "轻气泡" or "气泡模式" => "Bubble",
+            "qq" or "private" or "私聊" or "qq私聊" or "私聊推送" => "QQ",
+            _ => "Poke"
+        };
+    }
+
+    static string? NormalizeBoundModeName(string? bound)
+    {
+        if (string.IsNullOrWhiteSpace(bound))
+            return null;
+        string s = bound.Trim();
+        if (s is "__DEFAULT__" or "默认" or "官方" or "默认官方" or "默认官方报点")
+            return "__DEFAULT__";
+        if (s is "__STUDY__" or "学习模式" or "专注学习" or "专注学习模式")
+            return "__STUDY__";
+        return s;
+    }
+
+    static TimingMode ParseTimingMode(string? modeText, TimingMode fallback = TimingMode.Exponential)
+    {
+        if (string.IsNullOrWhiteSpace(modeText))
+            return fallback;
+        return modeText.Trim().ToLowerInvariant() switch
+        {
+            "fixed" or "固定" or "恒定" or "固定间隔" => TimingMode.Fixed,
+            "linear" or "线性" or "线性递增" or "阶梯" => TimingMode.Linear,
+            "sequence" or "seq" or "序列" or "自定义序列" => TimingMode.Sequence,
+            "dailyclock" or "clock" or "daily" or "定点" or "时刻表" => TimingMode.DailyClock,
+            "exponential" or "exp" or "指数" or "翻倍" or "指数退避" => TimingMode.Exponential,
+            _ => fallback,
+        };
+    }
+
+    TrackBTaskItem? GetActiveTrackBTaskItem()
+    {
+        if (string.IsNullOrWhiteSpace(Configuration.ActiveTrackBTaskName))
+            return null;
+        return Configuration.TrackBTasks.FirstOrDefault(t =>
+            string.Equals(t.Name, Configuration.ActiveTrackBTaskName, StringComparison.OrdinalIgnoreCase));
+    }
+
+    (string TaskName, string? BoundMode, string TriggerMode, bool AutoLoop, int MaxTimes, TimingSpec Timing, string Prompt, bool ResetOnInteraction, string SourceLabel) ResolveTrackBEffective()
+    {
+        TrackBTaskItem? active = GetActiveTrackBTaskItem();
+        string taskName = active != null && !string.IsNullOrWhiteSpace(active.Name)
+            ? active.Name
+            : (string.IsNullOrWhiteSpace(Configuration.TrackBTaskName) ? "自驱待办" : Configuration.TrackBTaskName);
+        string? boundRaw = active != null ? active.BoundReportModeName : Configuration.TrackBBoundReportModeName;
+        string? bound = NormalizeBoundModeName(boundRaw);
+        bool followBound = active != null ? active.FollowBoundTiming : Configuration.TrackBFollowBoundTiming;
+        string triggerMode = NormalizeTrackBMode(active != null ? active.TriggerMode : Configuration.TrackBTriggerMode);
+        bool autoLoop = active != null ? active.AutoLoop : Configuration.TrackBAutoLoop;
+        int maxTimes = Math.Max(0, active != null ? active.MaxTimes : Configuration.TrackBMaxTimes);
+        bool resetOnInteract = active != null ? active.ResetOnInteraction : Configuration.TrackBResetOnInteraction;
+        TimingSpec directSpec = active != null ? active.ToTimingSpec() : Configuration.TrackBDirectTimingSpec();
+        string customPrompt = active != null && !string.IsNullOrWhiteSpace(active.Prompt) ? active.Prompt : Configuration.TrackBPrompt;
+
+        string sourceLabel = "自建";
+        string effectivePrompt = customPrompt;
+        TimingSpec effectiveSpec = directSpec;
+
+        if (!string.IsNullOrWhiteSpace(bound))
+        {
+            if (bound == "__DEFAULT__")
+            {
+                sourceLabel = "多开·官方默认";
+                if (followBound)
+                    effectiveSpec = Configuration.GlobalTimingSpec();
+                if (string.IsNullOrWhiteSpace(active?.Prompt))
+                    effectivePrompt = string.IsNullOrWhiteSpace(Configuration.UpdatePrompt)
+                        ? "[第二主轨多开 · 默认报点] 请自主查看周围环境、新闻或做点有趣的事。"
+                        : $"[第二主轨多开 · 默认报点]\n{Configuration.UpdatePrompt}";
+            }
+            else if (bound == "__STUDY__")
+            {
+                sourceLabel = "多开·学习模式";
+                if (followBound)
+                {
+                    effectiveSpec = new TimingSpec
+                    {
+                        Mode = TimingMode.Linear,
+                        IntervalSeconds = Math.Max(10, Configuration.StudyBaseIntervalSeconds),
+                        StepSeconds = Math.Max(1, Configuration.StudyStepSeconds),
+                        MaxIntervalSeconds = Math.Max(Configuration.StudyBaseIntervalSeconds, Configuration.StudyMaxIntervalSeconds),
+                        RandomOffsetSeconds = 0,
+                        MinIntervalFloor = 10,
+                    };
+                }
+                if (string.IsNullOrWhiteSpace(active?.Prompt))
+                    effectivePrompt = $"[第二主轨多开 · 专注学习督导]\n{Configuration.StudyPrompt}";
+            }
+            else
+            {
+                CustomReportMode? rm = Configuration.CustomReportModes.FirstOrDefault(m =>
+                    string.Equals(m.Name, bound, StringComparison.OrdinalIgnoreCase));
+                sourceLabel = rm != null ? $"多开·{rm.Name}" : $"多开·{bound}";
+                if (rm != null)
+                {
+                    if (followBound)
+                        effectiveSpec = rm.IndependentActivity ? rm.ToTimingSpec() : Configuration.GlobalTimingSpec();
+                    if (string.IsNullOrWhiteSpace(active?.Prompt) && !string.IsNullOrWhiteSpace(rm.Prompt))
+                        effectivePrompt = $"[第二主轨多开 · {rm.Name}]\n{rm.Prompt}";
+                    if (rm.IndependentActivity && rm.ResetOnInteraction != null && active == null)
+                        resetOnInteract = rm.ResetOnInteraction.Value;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(effectivePrompt))
+            effectivePrompt = "[系统] 第二主轨（Track B）触发：你当前正同时跟进「{task}」。请以轻量的一两句话汇报或提醒，不要打断主线程。";
+
+        return (taskName, bound, triggerMode, autoLoop, maxTimes, effectiveSpec, effectivePrompt, resetOnInteract, sourceLabel);
+    }
+
+    void HandleTrackBInteractionReset()
+    {
+        if (Configuration.MasterTrackBMode == false || Configuration.TrackBEnabled == false)
+            return;
+        var eff = ResolveTrackBEffective();
+        if (eff.ResetOnInteraction == false)
+            return;
+        (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, 0);
+        TrackBTriggeredCount = 0;
+        TrackBNextActivityTime = nextAt;
+        SaveTrackBState();
+    }
+
+    void SyncTrackBFromConfigChange(SystemEventBoostServiceConfig old, SystemEventBoostServiceConfig value)
+    {
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+
+        if (value.MasterTrackBMode && value.TrackBEnabled)
+        {
+            if (old.TrackBEnabled == false
+                || !string.Equals(old.ActiveTrackBTaskName, value.ActiveTrackBTaskName, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(old.TrackBBoundReportModeName, value.TrackBBoundReportModeName, StringComparison.OrdinalIgnoreCase)
+                || old.TrackBTimingMode != value.TrackBTimingMode
+                || old.TrackBIntervalSeconds != value.TrackBIntervalSeconds)
+            {
+                if (old.TrackBEnabled == false)
+                    TrackBTriggeredCount = 0;
+                (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
+                TrackBNextActivityTime = nextAt;
+            }
+        }
+        else
+        {
+            TrackBNextActivityTime = null;
+        }
+        SaveTrackBState();
+    }
+
+    void SaveTrackBState()
+    {
+        try
+        {
+            lock (trackBStateLock)
+            {
+                string path = TrackBStatePath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var eff = ResolveTrackBEffective();
+                var obj = new JsonObject
+                {
+                    ["Enabled"] = Configuration.TrackBEnabled,
+                    ["ActiveTaskName"] = Configuration.ActiveTrackBTaskName,
+                    ["TaskName"] = eff.TaskName,
+                    ["BoundReportModeName"] = eff.BoundMode,
+                    ["SourceLabel"] = eff.SourceLabel,
+                    ["IntervalSeconds"] = Math.Clamp(eff.Timing.IntervalSeconds, 5, 86400),
+                    ["AutoLoop"] = eff.AutoLoop,
+                    ["Mode"] = eff.TriggerMode,
+                    ["MaxTimes"] = eff.MaxTimes,
+                    ["TriggeredCount"] = Math.Max(0, TrackBTriggeredCount),
+                    ["NextTriggerAt"] = TrackBNextActivityTime?.ToString("O"),
+                    ["UpdatedAt"] = DateTime.Now.ToString("O")
+                };
+                var opts = new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                };
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, obj.ToJsonString(opts), Encoding.UTF8);
+                File.Move(tmp, path, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "保存 Track B 状态文件失败");
+        }
+    }
+
+    void LoadTrackBState()
+    {
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+
+        try
+        {
+            string path = TrackBStatePath;
+            if (!File.Exists(path))
+            {
+                if (Configuration.MasterTrackBMode && Configuration.TrackBEnabled)
+                {
+                    (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, 0);
+                    TrackBNextActivityTime = nextAt;
+                    SaveTrackBState();
+                }
+                return;
+            }
+
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            JsonObject? obj = JsonNode.Parse(json)?.AsObject();
+            if (obj == null)
+                return;
+
+            bool enabled = obj["Enabled"]?.GetValue<bool>() ?? false;
+            string? activeName = obj["ActiveTaskName"]?.GetValue<string>();
+            string taskName = obj["TaskName"]?.GetValue<string>() ?? eff.TaskName;
+            string? boundName = obj["BoundReportModeName"]?.GetValue<string>();
+            int intervalSec = obj["IntervalSeconds"]?.GetValue<int>() ?? Configuration.TrackBIntervalSeconds;
+            bool autoLoop = obj["AutoLoop"]?.GetValue<bool>() ?? Configuration.TrackBAutoLoop;
+            string mode = NormalizeTrackBMode(obj["Mode"]?.GetValue<string>() ?? Configuration.TrackBTriggerMode);
+            int maxTimes = Math.Max(0, obj["MaxTimes"]?.GetValue<int>() ?? Configuration.TrackBMaxTimes);
+            int triggeredCount = Math.Max(0, obj["TriggeredCount"]?.GetValue<int>() ?? 0);
+            string? nextAtStr = obj["NextTriggerAt"]?.GetValue<string>();
+
+            if (enabled && Configuration.MasterTrackBMode)
+            {
+                Configuration.TrackBEnabled = true;
+                if (!string.IsNullOrWhiteSpace(activeName))
+                    Configuration.ActiveTrackBTaskName = activeName;
+                if (!string.IsNullOrWhiteSpace(boundName))
+                    Configuration.TrackBBoundReportModeName = boundName;
+                Configuration.TrackBTaskName = taskName;
+                Configuration.TrackBIntervalSeconds = Math.Clamp(intervalSec, 5, 86400);
+                Configuration.TrackBAutoLoop = autoLoop;
+                Configuration.TrackBTriggerMode = mode;
+                Configuration.TrackBMaxTimes = maxTimes;
+
+                eff = ResolveTrackBEffective();
+                CurrentTrackBTask = eff.TaskName;
+                CurrentTrackBSourceLabel = eff.SourceLabel;
+                CurrentTrackBMode = eff.TriggerMode;
+                CurrentTrackBMaxTimes = eff.MaxTimes;
+                TrackBTriggeredCount = triggeredCount;
+
+                if (!string.IsNullOrWhiteSpace(nextAtStr)
+                    && DateTime.TryParse(nextAtStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime parsedNext))
+                {
+                    TrackBNextActivityTime = parsedNext > DateTime.Now ? parsedNext : DateTime.Now.AddSeconds(4);
+                }
+                else
+                {
+                    (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
+                    TrackBNextActivityTime = nextAt;
+                }
+            }
+            else
+            {
+                Configuration.TrackBEnabled = false;
+                TrackBNextActivityTime = null;
+                TrackBTriggeredCount = 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "加载 Track B 状态文件失败");
+        }
+    }
+
+    void TickTrackB()
+    {
+        if (Configuration.MasterTrackBMode == false || Configuration.TrackBEnabled == false)
+        {
+            if (TrackBNextActivityTime != null)
+                TrackBNextActivityTime = null;
+            return;
+        }
+        if (IsSleeping)
+            return;
+        if (Configuration.TrackBSuppressInWorkMode && IsWorkModeActive)
+            return;
+
+        if (TrackBNextActivityTime == null)
+        {
+            var eff = ResolveTrackBEffective();
+            CurrentTrackBTask = eff.TaskName;
+            CurrentTrackBSourceLabel = eff.SourceLabel;
+            CurrentTrackBMode = eff.TriggerMode;
+            CurrentTrackBMaxTimes = eff.MaxTimes;
+            (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
+            TrackBNextActivityTime = nextAt;
+            SaveTrackBState();
+            return;
+        }
+
+        if (DateTime.Now >= TrackBNextActivityTime.Value)
+            FireTrackB();
+    }
+
+    void FireTrackB()
+    {
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+
+        TrackBTriggeredCount++;
+        trackBLastFiredAt = DateTime.Now;
+        trackBLastTaskName = eff.TaskName;
+
+        bool reachedMax = eff.MaxTimes > 0 && TrackBTriggeredCount >= eff.MaxTimes;
+        bool shouldStop = !eff.AutoLoop || reachedMax;
+
+        if (shouldStop)
+        {
+            Configuration.TrackBEnabled = false;
+            TrackBNextActivityTime = null;
+            SaveConfig();
+        }
+        else
+        {
+            (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
+            TrackBNextActivityTime = nextAt;
+        }
+
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveTrackBState();
+
+        int alertSec = Math.Clamp(Configuration.TrackBAlertSeconds, 5, 300);
+        string countTag = eff.MaxTimes > 0
+            ? $"（{TrackBTriggeredCount}/{eff.MaxTimes}）"
+            : (TrackBTriggeredCount > 1 ? $"（第{TrackBTriggeredCount}次）" : "");
+        string endTag = shouldStop ? " · 已完结" : "";
+
+        switch (eff.TriggerMode)
+        {
+            case "Silent":
+                trackBAlertUntil = DateTime.Now.AddSeconds(alertSec);
+                trackBToastText = null;
+                break;
+
+            case "Bubble":
+                trackBAlertUntil = DateTime.Now.AddSeconds(alertSec);
+                trackBToastText = $"提醒：{eff.TaskName}{countTag}{endTag}";
+                _ = TryShowDeskPetBubbleAsync($"【{eff.TaskName}】时间到啦{countTag}{endTag}");
+                break;
+
+            case "QQ":
+                trackBAlertUntil = DateTime.Now.AddSeconds(Math.Min(alertSec, 15));
+                trackBToastText = $"已私聊 QQ 提醒：{eff.TaskName}{countTag}";
+                _ = TrySendOwnerPrivateQQAsync($"[第二主轨 · {CharacterName}] {eff.TaskName}{countTag}{(shouldStop ? "（本次后已自动完结）" : "")}",
+                    onFail: reason =>
+                    {
+                        trackBToastText = $"QQ未送达({reason})：{eff.TaskName}{countTag}";
+                        interactor.Poke($"[第二主轨 QQ 未送达（{reason}），转为当前信道提醒] {eff.TaskName}{countTag}");
+                    });
+                break;
+
+            default:
+                trackBAlertUntil = DateTime.Now.AddSeconds(10);
+                trackBToastText = null;
+                string content = eff.Prompt.Replace("{task}", eff.TaskName);
+                if (eff.MaxTimes > 0)
+                    content += $"（当前第 {TrackBTriggeredCount}/{eff.MaxTimes} 次{(shouldStop ? "，已达上限将自动完结" : "")}）";
+                if (!string.IsNullOrWhiteSpace(eff.BoundMode) && !content.Contains(eff.SourceLabel))
+                    content = $"[{eff.SourceLabel}] {content}";
+                interactor.Poke(content);
+                break;
+        }
+    }
+
+    public void ClearTrackBAlert()
+    {
+        trackBAlertUntil = null;
+        trackBToastText = null;
+    }
+
+    public string SnoozeTrackBFromUi(int minutes) => SnoozeTrackBCore(minutes, fromUi: true);
+    public string CompleteTrackBFromUi() => CompleteTrackBCore(remark: null, fromUi: true);
+
+    public string SwitchTrackBFromUi(string? taskNameOrBoundMode)
+    {
+        if (string.IsNullOrWhiteSpace(taskNameOrBoundMode))
+            return CompleteTrackBCore("手动关闭", fromUi: true);
+        return ActivateTrackBTarget(taskNameOrBoundMode.Trim(), fromUi: true);
+    }
+
+    public void ResetTrackBStateFromUi()
+    {
+        TrackBTriggeredCount = 0;
+        ClearTrackBAlert();
+        var eff = ResolveTrackBEffective();
+        if (Configuration.TrackBEnabled)
+        {
+            (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, 0);
+            TrackBNextActivityTime = nextAt;
+        }
+        SaveTrackBState();
+    }
+
+    string ActivateTrackBTarget(string nameOrMode, bool fromUi)
+    {
+        if (Configuration.MasterTrackBMode == false)
+        {
+            if (!fromUi) interactor.Poke("(第二主轨总开关已关闭)");
+            return "总开关已关闭";
+        }
+
+        TrackBTaskItem? item = Configuration.TrackBTasks.FirstOrDefault(t =>
+            t.Enabled && string.Equals(t.Name, nameOrMode, StringComparison.OrdinalIgnoreCase));
+
+        if (item != null)
+        {
+            Configuration.ActiveTrackBTaskName = item.Name;
+            Configuration.TrackBEnabled = true;
+            Configuration.TrackBTaskName = item.Name;
+            Configuration.TrackBBoundReportModeName = item.BoundReportModeName;
+            Configuration.TrackBTriggerMode = NormalizeTrackBMode(item.TriggerMode);
+        }
+        else
+        {
+            string? bound = NormalizeBoundModeName(nameOrMode);
+            bool isMainMode = bound is "__DEFAULT__" or "__STUDY__"
+                || Configuration.CustomReportModes.Any(m => m.Enabled && string.Equals(m.Name, bound, StringComparison.OrdinalIgnoreCase));
+
+            if (isMainMode)
+            {
+                string displayName = bound == "__DEFAULT__" ? "默认官方报点" : (bound == "__STUDY__" ? "专注学习模式" : bound!);
+                Configuration.ActiveTrackBTaskName = null;
+                Configuration.TrackBEnabled = true;
+                Configuration.TrackBBoundReportModeName = bound;
+                Configuration.TrackBFollowBoundTiming = true;
+                Configuration.TrackBTaskName = displayName;
+                Configuration.TrackBTriggerMode = "Poke";
+                Configuration.TrackBAutoLoop = true;
+                Configuration.TrackBMaxTimes = 0;
+            }
+            else
+            {
+                if (!fromUi)
+                    interactor.Poke($"(未找到启用的 Track B 自建任务或主报点模式「{nameOrMode}」，可先用 <CreateTrackBTask/> 创建)");
+                return $"未找到「{nameOrMode}」";
+            }
+        }
+
+        TrackBTriggeredCount = 0;
+        ClearTrackBAlert();
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+        (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, 0);
+        TrackBNextActivityTime = nextAt;
+
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveConfig();
+        SaveTrackBState();
+
+        string msg = $"已开启 {eff.SourceLabel}：{eff.TaskName}（{eff.TriggerMode} · {TimingEngine.FormatSummary(eff.Timing)}）";
+        if (!fromUi) interactor.Poke($"({msg})");
+        return msg;
+    }
+
+    string SnoozeTrackBCore(int minutes, bool fromUi)
+    {
+        if (Configuration.MasterTrackBMode == false)
+        {
+            if (!fromUi) interactor.Poke("(第二主轨总开关已关闭)");
+            return "总开关已关闭";
+        }
+        int mins = Math.Clamp(minutes, 1, 1440);
+        DateTime now = DateTime.Now;
+        bool recentlyFired = trackBLastFiredAt != null && (now - trackBLastFiredAt.Value).TotalMinutes <= 15;
+
+        if (Configuration.TrackBEnabled)
+        {
+            TrackBNextActivityTime = (recentlyFired || TrackBNextActivityTime == null || TrackBNextActivityTime.Value <= now)
+                ? now.AddMinutes(mins)
+                : TrackBNextActivityTime.Value.AddMinutes(mins);
+        }
+        else if (!string.IsNullOrWhiteSpace(trackBLastTaskName) && recentlyFired)
+        {
+            Configuration.TrackBEnabled = true;
+            TrackBNextActivityTime = now.AddMinutes(mins);
+        }
+        else
+        {
+            if (!fromUi) interactor.Poke("(当前没有运行中或刚触发的第二主轨任务，无法顺延)");
+            return "无运行中任务";
+        }
+
+        ClearTrackBAlert();
+        trackBLastFiredAt = null;
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveConfig();
+        SaveTrackBState();
+
+        string nextStr = TrackBNextActivityTime!.Value.ToString("HH:mm:ss");
+        if (!fromUi)
+            interactor.Poke($"(已将第二主轨【{CurrentTrackBTask}】顺延 {mins} 分钟，下次提醒：{nextStr})");
+        return $"已顺延至 {nextStr}";
+    }
+
+    string CompleteTrackBCore(string? remark, bool fromUi)
+    {
+        if (Configuration.TrackBEnabled == false && TrackBNextActivityTime == null)
+        {
+            if (!fromUi) interactor.Poke("(当前未运行第二主轨 Track B)");
+            return "当前未运行";
+        }
+
+        string oldTask = CurrentTrackBTask;
+        Configuration.TrackBEnabled = false;
+        TrackBNextActivityTime = null;
+        ClearTrackBAlert();
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveConfig();
+        SaveTrackBState();
+
+        if (!fromUi)
+        {
+            interactor.Poke(string.IsNullOrWhiteSpace(remark)
+                ? $"(第二主轨 Track B【{oldTask}】已完成并关闭)"
+                : $"(第二主轨 Track B【{oldTask}】已完成并关闭：{remark})");
+        }
+        return $"已完结「{oldTask}」";
+    }
+
+    #endregion
+
+    #region 连环催办轰炸（BombardMode）
+
+    void SaveBombardState()
+    {
+        try
+        {
+            lock (bombardLock)
+            {
+                string path = BombardStatePath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var opts = new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                };
+                string json = JsonSerializer.Serialize(bombardTasks, opts);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, json, Encoding.UTF8);
+                File.Move(tmp, path, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "保存 Bombard 状态文件失败");
+        }
+    }
+
+    void LoadBombardState()
+    {
+        try
+        {
+            string path = BombardStatePath;
+            if (!File.Exists(path))
+                return;
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<List<BombardTaskItem>>(json);
+            if (loaded == null)
+                return;
+            lock (bombardLock)
+            {
+                bombardTasks.Clear();
+                foreach (var item in loaded)
+                {
+                    if (item.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending)
+                    {
+                        if (item.NextTriggerAt < DateTime.Now)
+                            item.NextTriggerAt = DateTime.Now.AddSeconds(5);
+                    }
+                    bombardTasks.Add(item);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "加载 Bombard 状态文件失败");
+        }
+    }
+
+    void TickBombard()
+    {
+        if (Configuration.MasterBombardMode == false || IsSleeping)
+            return;
+
+        List<BombardTaskItem>? dueList = null;
+        lock (bombardLock)
+        {
+            DateTime now = DateTime.Now;
+            foreach (var item in bombardTasks)
+            {
+                if (item.Status is not (BombardTaskStatus.Bombarding or BombardTaskStatus.Pending))
+                    continue;
+                if (now >= item.NextTriggerAt)
+                    (dueList ??= []).Add(item);
+            }
+        }
+        if (dueList == null || dueList.Count == 0)
+            return;
+
+        foreach (var item in dueList)
+            FireBombardItem(item);
+        SaveBombardState();
+    }
+
+    void FireBombardItem(BombardTaskItem item)
+    {
+        bool escalated;
+        bool finished;
+        int curRound;
+        int maxRounds;
+        string taskName;
+        string customPrompt;
+
+        lock (bombardLock)
+        {
+            item.Status = BombardTaskStatus.Bombarding;
+            item.CurrentRound++;
+            item.LastTriggeredAt = DateTime.Now;
+            curRound = item.CurrentRound;
+            maxRounds = item.MaxRounds;
+            taskName = item.TaskName;
+            customPrompt = string.IsNullOrWhiteSpace(item.Prompt) ? item.TaskName : item.Prompt!;
+            escalated = item.EscalateRound > 0 && curRound >= item.EscalateRound;
+            finished = maxRounds > 0 && curRound >= maxRounds;
+
+            if (finished)
+                item.Status = BombardTaskStatus.Exhausted;
+            else
+                item.NextTriggerAt = DateTime.Now.AddSeconds(Math.Clamp(item.IntervalSeconds, 5, 3600));
+        }
+
+        string roundBadge = maxRounds > 0 ? $"第 {curRound}/{maxRounds} 轮" : $"第 {curRound} 轮";
+        string tailHint = finished
+            ? "（已达最大轰炸轮数并结束）"
+            : $"（若已达成请立即调用 <StopBombard taskId=\"{item.Id}\"/> 停止催办）";
+
+        if (escalated)
+        {
+            _ = TryShowDeskPetBubbleAsync($"[紧急催办 {roundBadge}] {taskName}");
+            _ = TrySendOwnerPrivateQQAsync($"[连环催办升级 · {CharacterName}] ({roundBadge}) {customPrompt}", null);
+        }
+        else
+        {
+            _ = TryShowDeskPetBubbleAsync($"[催办 {roundBadge}] {taskName}");
+        }
+
+        interactor.Poke($"[连环催办轰炸{(escalated ? "·双轨升级" : "")} | ID:{item.Id} | {roundBadge}] 目标：{taskName}\n提示：{customPrompt}\n{tailHint}");
+    }
+
+    public string StopBombardFromUi(string? id)
+    {
+        int count = 0;
+        lock (bombardLock)
+        {
+            foreach (var t in bombardTasks)
+            {
+                if (t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending
+                    && (string.IsNullOrWhiteSpace(id) || string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)))
+                {
+                    t.Status = BombardTaskStatus.Stopped;
+                    t.ResolveReason = "面板手动停止";
+                    count++;
+                }
+            }
+        }
+        if (count > 0) SaveBombardState();
+        return count > 0 ? $"已停止 {count} 项" : "无活跃催办";
+    }
+
+    public string ClearAllBombardFromUi()
+    {
+        int count = 0;
+        lock (bombardLock)
+        {
+            foreach (var t in bombardTasks)
+            {
+                if (t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending)
+                {
+                    t.Status = BombardTaskStatus.Stopped;
+                    t.ResolveReason = "面板一键全停";
+                    count++;
+                }
+            }
+        }
+        if (count > 0) SaveBombardState();
+        return count > 0 ? $"已全停 {count} 项" : "无活跃催办";
+    }
+
+    #endregion
+
+    #region 跨模块轻量派发（桌宠气泡 & QQ直推）
+
+    async Task TryShowDeskPetBubbleAsync(string text)
+    {
+        try
+        {
+            var instances = ChatActivity?.Container?.Instances.ToList();
+            if (instances == null || instances.Count == 0)
+                return;
+
+            object? deskPet = instances.FirstOrDefault(inst =>
+                inst.GetType().FullName == "Alife.Function.DeskPet.Live2DDeskPet"
+                || inst.GetType().GetInterfaces().Any(i => i.FullName == "Alife.Function.DeskPet.IDeskPet"));
+            if (deskPet == null)
+                return;
+
+            MethodInfo? showMethod = deskPet.GetType().GetMethod("ShowSubtitle", BindingFlags.Public | BindingFlags.Instance);
+            if (showMethod == null)
+                return;
+
+            object? ret = showMethod.Invoke(deskPet, [text]);
+            if (ret is Task t)
+                await t;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "调用桌宠 ShowSubtitle 轻气泡失败");
+        }
+    }
+
+    async Task TrySendOwnerPrivateQQAsync(string qqText, Action<string>? onFail)
+    {
+        string failReason = "";
+        try
+        {
+            var instances = ChatActivity?.Container?.Instances.ToList();
+            object? qchat = instances?.FirstOrDefault(inst =>
+                inst.GetType().FullName == "Alife.Function.QChat.QChatService"
+                || inst.GetType().FullName == "QQSuite.Core.QChatService");
+            if (qchat == null)
+            {
+                failReason = "未启用 QChatService";
+            }
+            else
+            {
+                Type qType = qchat.GetType();
+                bool isConnected = (bool)(qType.GetProperty("IsConnected")?.GetValue(qchat) ?? false);
+                object? qCfg = qType.GetProperty("Configuration")?.GetValue(qchat);
+                long ownerId = qCfg != null ? (long)(qCfg.GetType().GetProperty("OwnerId")?.GetValue(qCfg) ?? 0L) : 0L;
+                object? oneBotClient = qType.GetField("oneBotClient", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)?.GetValue(qchat);
+
+                if (!isConnected || oneBotClient == null)
+                {
+                    failReason = "QQ 未连接";
+                }
+                else if (ownerId <= 0)
+                {
+                    failReason = "未配置 OwnerId";
+                }
+                else
+                {
+                    MethodInfo? instSend = oneBotClient.GetType().GetMethod("SendPrivateMessage",
+                        BindingFlags.Public | BindingFlags.Instance, null, [typeof(long), typeof(string)], null);
+                    if (instSend != null)
+                    {
+                        object? ret = instSend.Invoke(oneBotClient, [ownerId, qqText]);
+                        if (ret is Task t)
+                            await t;
+                        return;
+                    }
+
+                    Type? extType = qType.Assembly.GetType("Alife.Function.QChat.OneBotExtensions");
+                    MethodInfo? extSend = extType?.GetMethod("SendPrivateMessage", BindingFlags.Public | BindingFlags.Static);
+                    if (extSend != null)
+                    {
+                        object? ret = extSend.Invoke(null, [oneBotClient, ownerId, qqText]);
+                        if (ret is Task t)
+                            await t;
+                        return;
+                    }
+                    failReason = "未找到 SendPrivateMessage";
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failReason = ex.Message;
+            logger.LogWarning(ex, "直推 QQ 私聊失败");
+        }
+        onFail?.Invoke(failReason);
+    }
+
+    #endregion
+
+    #region 自主活跃调度（融合学习模式 + 灵活计时 + 各模式叠加）
+
     void TickSleep()
     {
         if (sleepUntil == null || DateTime.Now < sleepUntil.Value)
             return;
-
         sleepUntil = null;
         sleepWaitForUser = false;
         sleepWakePending = true;
         continuousTimerCount = 0;
-        nextActivityTime = DateTime.Now;   //立即排一轮醒来报点，保证"到设定时间自动睡醒"
+        nextActivityTime = DateTime.Now;
         lastScheduleTime = DateTime.Now;
-        Console.WriteLine($"[主动事件增强] 睡眠时间到，自动唤醒：[{CharacterName}]");
     }
 
     void TickActivity()
     {
-        //配置指纹校验：框架既可能整体替换 Configuration 对象（走 setter 热应用），
-        //也可能「就地更新配置对象的字段」（不走 setter）——后者会让已排定的下次活跃时刻停留在旧参数上，
-        //典型表现是角色刚激活时第一个周期仍按默认配置的间隔/峰谷抑制状态走。每个 tick 比对指纹即可立即纠正。
         if (scheduleFingerprint != BuildScheduleFingerprint())
             ResetScheduling();
 
-        //工作模式：最高优先级，专注任务执行，不进行其他主动报点（由 TickWorkMode 推进步骤）
         if (IsWorkModeActive)
         {
             nextActivityTime = DateTime.Now.AddSeconds(5);
             return;
         }
-
-        //睡眠：绝对压制，优先于一切时间检查（睡眠期间持续轮询刷新，确保倒计时结束后立即恢复）
         if (IsSleeping)
         {
             nextActivityTime = DateTime.Now.AddSeconds(10);
             return;
         }
-
         if (DateTime.Now < nextActivityTime && sleepWakePending == false)
             return;
 
         (TimeSpan interval, string? text) = ComposeActivity();
 
-        //到点自动睡醒：提示随本轮报点一起发出（不与报点分成两轮）；
-        //若此时正处于高峰抑制等「无报点」状态，也单独发一条睡醒提示，保证到点必定醒来。
         if (sleepWakePending)
         {
             string wakeText = string.IsNullOrWhiteSpace(Configuration.SleepWakePrompt)
@@ -1030,14 +1753,13 @@ public class SystemEventBoostService(
 
         if (string.IsNullOrEmpty(text))
         {
-            nextActivityTime = DateTime.Now.Add(interval); //高峰抑制等：不Poke，稍后重查
+            nextActivityTime = DateTime.Now.Add(interval);
             lastScheduleTime = DateTime.Now;
             return;
         }
-
         if (functionService.IsIdle == false)
         {
-            nextActivityTime = DateTime.Now.Add(interval); //与AI活动碰撞，延迟重试（保留睡醒提示，下次再发）
+            nextActivityTime = DateTime.Now.Add(interval);
             lastScheduleTime = DateTime.Now;
             return;
         }
@@ -1045,26 +1767,61 @@ public class SystemEventBoostService(
         sleepWakePending = false;
         interactor.Poke(text);
         continuousTimerCount++;
-        //用递增后的连续次数重新合成下次间隔：
-        //报点 N 完成后，下一次报点直接按「已连续触发 N 次」翻倍，而不是等 N+1 次报点才翻倍
-        //(旧逻辑用递增前的 count 设置 next，导致报点事件间隔恒为基础间隔，翻倍延迟一次报点)
+        if (IsStudyModeActive && isStudyBreakPhase == false)
+            studyFocusLevel++;
+
         (TimeSpan nextInterval, _) = ComposeActivity();
         nextActivityTime = DateTime.Now.Add(nextInterval);
         lastScheduleTime = DateTime.Now;
     }
 
-    /// <summary>按优先级叠加各模式，合成当前自主活跃的间隔与提示文本</summary>
     (TimeSpan Interval, string? Text) ComposeActivity()
     {
-        // ---- 峰谷模式：高峰时段停止自主活跃（主人手动催促时绕过一次） ----
+        if (IsStudyModeActive)
+        {
+            studyPhaseStartTime ??= DateTime.Now;
+            int sessionMin = Configuration.StudySessionMinutes > 0 ? Configuration.StudySessionMinutes : 45;
+            int breakMin = Configuration.StudyBreakMinutes > 0 ? Configuration.StudyBreakMinutes : 10;
+            double elapsedMin = (DateTime.Now - studyPhaseStartTime.Value).TotalMinutes;
+
+            if (isStudyBreakPhase)
+            {
+                int breakElapsed = (int)elapsedMin;
+                int remainMin = Math.Max(0, breakMin - breakElapsed);
+                StringBuilder breakSb = new("系统周期报点。");
+                int breakInterval = Math.Max(30, Configuration.StudyBreakIntervalSeconds);
+                if (elapsedMin >= breakMin)
+                    breakSb.Append($"【放风结束】{breakMin}m 放风已满。请温和提醒收尾归座，归座后调用 <StartStudySession/> 开启新一轮专注冲刺");
+                else
+                    breakSb.Append($"【学习放风中】放风休整中（已休 {breakElapsed}/{breakMin}m，剩 {remainMin}m）。静默守护不打扰；若已提前归座看题，可调用 <StartStudySession/>");
+                return (TimeSpan.FromSeconds(breakInterval), breakSb.ToString());
+            }
+            else
+            {
+                int baseInterval = Math.Max(10, Configuration.StudyBaseIntervalSeconds);
+                int step = Math.Max(1, Configuration.StudyStepSeconds);
+                int maxInterval = Math.Max(baseInterval, Configuration.StudyMaxIntervalSeconds);
+                int studyInterval = Math.Min(maxInterval, baseInterval + studyFocusLevel * step);
+
+                int focusElapsed = (int)elapsedMin;
+                StringBuilder studySb = new("系统周期报点。");
+                if (elapsedMin >= sessionMin)
+                    studySb.Append($"【专注目标达成】本轮专注已满 {focusElapsed} 分钟（达成 {sessionMin} 分钟目标）！请热情肯定并提醒进入 {breakMin} 分钟放风，同时调用 <StartStudyBreak/> 转入放风阶段");
+                else
+                {
+                    studySb.Append(Configuration.StudyPrompt);
+                    studySb.Append($" (专注节律: {focusElapsed}/{sessionMin}m, 阶梯 Lv.{studyFocusLevel}, 巡检 {studyInterval}s)");
+                }
+                return (TimeSpan.FromSeconds(studyInterval), studySb.ToString());
+            }
+        }
+
         bool peakActive = Configuration.MasterPeakMode && Configuration.PeakModeEnabled && IsPeakHour(DateTime.Now);
         if (peakActive && forceNextPoke)
             forceNextPoke = false;
         else if (peakActive && (Configuration.PeakSuppressGameMode || IsGameModeActive == false))
-            return (TimeSpan.FromMinutes(5), null); //自主活跃暂停，5分钟后重查
-        //不抑制游戏陪伴时，继续按游戏模式逻辑
+            return (TimeSpan.FromMinutes(5), null);
 
-        // ---- 游戏陪伴模式：固定间隔 ----
         if (IsGameModeActive)
         {
             int gameInterval = Math.Max(10, Configuration.GamePokeIntervalSeconds);
@@ -1074,14 +1831,13 @@ public class SystemEventBoostService(
             return (TimeSpan.FromSeconds(gameInterval), gameText);
         }
 
-        // ---- 周期报点（继承官方算法；独立活跃机制的自定义模式使用自己的一组参数） ----
-        (int actInterval, int actOffset, _, int actMaxRetry) = GetActivityParams();
-        int interval = GetNextInterval(continuousTimerCount, Random.Shared.Next(-actOffset, actOffset));
+        TimingSpec spec = GetActiveTimingSpec();
+        (int intervalSec, DateTime nextAt) = TimingEngine.ComputeNext(spec, continuousTimerCount);
 
         StringBuilder sb = new();
-        if (reportPromptPreInjected && GetActiveReportMode() == null)
+        CustomReportMode? activeMode = GetActiveReportMode();
+        if (reportPromptPreInjected && activeMode == null)
         {
-            //预注入模式（对齐官方 5.x）：提示词已注入系统提示词，报点只做引用，省 token
             sb.AppendLine("系统周期报点(请参考【闲时行动建议】)");
         }
         else
@@ -1089,134 +1845,673 @@ public class SystemEventBoostService(
             sb.AppendLine("系统周期报点。");
             sb.AppendLine(GetActiveReportPrompt());
         }
-        if (continuousTimerCount >= actMaxRetry)
+        if (spec.Mode == TimingMode.Exponential && continuousTimerCount >= Math.Clamp(spec.MaxRetryCount, 0, 20))
             sb.Append(Configuration.MasterAwake
                 ? $"(系统周期报点已达最大间隔时间，如果你想重新活跃一段时间，请使用<{nameof(Awake)}>来重置周期报点)"
                 : "(系统周期报点已达最大间隔时间，与主人聊几句即可重新活跃)");
 
-        // ---- 撒娇模式：压缩间隔 + 促粘人（勿扰开启时被覆盖） ----
+        int finalSec = intervalSec;
         if (IsCuteModeActive && IsDndActive == false)
         {
             int cuteInterval = Math.Max(20, Configuration.CuteMinIntervalSeconds);
-            //智能节流：一段时间无真实互动则自动拉长间隔，避免高频空转烧token
             if ((DateTime.Now - lastUserInteractionTime).TotalSeconds > Configuration.CuteIdleThrottleSeconds)
                 cuteInterval = Math.Max(cuteInterval, Configuration.CuteMinIntervalSeconds * 3);
-
-            interval = Math.Min(interval, cuteInterval);
+            finalSec = Math.Min(finalSec, cuteInterval);
             sb.AppendLine(Configuration.CutePrompt);
         }
-
-        // ---- 勿扰模式：自主活动但不打扰主人 ----
         if (IsDndActive)
         {
-            interval = Math.Max(interval, actInterval); //勿扰下保持克制间隔
+            finalSec = Math.Max(finalSec, Math.Max(10, spec.IntervalSeconds));
             sb.AppendLine(GetDndText());
         }
 
-        return (TimeSpan.FromSeconds(Math.Max(1, interval)), sb.ToString());
+        TimeSpan span = finalSec != intervalSec
+            ? TimeSpan.FromSeconds(Math.Max(5, finalSec))
+            : (nextAt - DateTime.Now);
+        if (span.TotalSeconds < 1)
+            span = TimeSpan.FromSeconds(1);
+        return (span, sb.ToString());
     }
 
-    /// <summary>
-    /// 当前生效的周期报点提示词：优先使用激活的自定义报点模式，否则回退官方默认 UpdatePrompt。
-    /// </summary>
     string? GetActiveReportPrompt()
     {
         string? prompt = GetActiveReportMode()?.Prompt;
         return string.IsNullOrWhiteSpace(prompt) ? Configuration.UpdatePrompt : prompt;
     }
 
-    /// <summary>当前激活的自定义报点模式（未激活/已停用/不存在时为 null）</summary>
     CustomReportMode? GetActiveReportMode() =>
         string.IsNullOrWhiteSpace(Configuration.ActiveReportModeName)
             ? null
             : Configuration.CustomReportModes.FirstOrDefault(
                 m => m.Enabled && string.Equals(m.Name, Configuration.ActiveReportModeName, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>
-    /// 当前生效的活跃机制参数：激活的自定义报点模式若开启「独立活跃机制」则用该模式自己的一组参数，
-    /// 否则沿用全局活跃机制（间隔/随机偏移/倍数/最大翻倍次数）。
-    /// </summary>
-    (int Interval, int Offset, int Multiplier, int MaxRetry) GetActivityParams()
+    TimingSpec GetActiveTimingSpec()
     {
         CustomReportMode? mode = GetActiveReportMode();
         if (mode is { IndependentActivity: true })
-        {
-            return (Math.Max(10, mode.IntervalSeconds),
-                Math.Max(0, mode.RandomOffsetSeconds),
-                Math.Max(1, mode.IntervalMultiplier),
-                Math.Clamp(mode.MaxRetryCount, 0, 20));
-        }
-        return (Math.Max(10, Configuration.UpdateInterval),
-            Math.Max(0, Configuration.UpdateRandomOffset),
-            Math.Max(1, Configuration.UpdateIntervalMultiplier),
-            Math.Clamp(Configuration.UpdateMaxRetryCount, 0, 20));
+            return mode.ToTimingSpec();
+        return Configuration.GlobalTimingSpec();
     }
 
-    /// <summary>当前生效的活跃机制描述（供 UI / AI 展示）</summary>
+    bool ShouldResetOnInteraction()
+    {
+        CustomReportMode? mode = GetActiveReportMode();
+        if (mode is { IndependentActivity: true } && mode.ResetOnInteraction != null)
+            return mode.ResetOnInteraction.Value;
+        return true;
+    }
+
     public string ActivityParamsText
     {
         get
         {
-            (int interval, int offset, int multiplier, int maxRetry) = GetActivityParams();
             CustomReportMode? mode = GetActiveReportMode();
             string scope = mode is { IndependentActivity: true } ? $"「{mode.Name}」独立" : "全局";
-            return $"{scope} {interval}s±{offset} ×{multiplier}^{maxRetry}";
+            return $"{scope} · {TimingEngine.FormatSummary(GetActiveTimingSpec())}";
         }
-    }
-
-    int GetNextInterval(int layer, int shake)
-    {
-        (int baseInterval, _, int multiplier, int maxRetry) = GetActivityParams();
-        int pow = (int)MathF.Pow(multiplier, MathF.Min(layer, maxRetry));
-        return Math.Max(1, (baseInterval + shake) * pow);
     }
 
     void NextActivity()
     {
-        var (_, offset, _, _) = GetActivityParams();
-        nextActivityTime = DateTime.Now.AddSeconds(
-            GetNextInterval(continuousTimerCount, Random.Shared.Next(-offset, offset)));
+        if (IsStudyModeActive)
+        {
+            (TimeSpan span, _) = ComposeActivity();
+            nextActivityTime = DateTime.Now.Add(span);
+            lastScheduleTime = DateTime.Now;
+            return;
+        }
+        TimingSpec spec = GetActiveTimingSpec();
+        (_, DateTime nextAt) = TimingEngine.ComputeNext(spec, continuousTimerCount);
+        nextActivityTime = nextAt;
         lastScheduleTime = DateTime.Now;
     }
 
-    /// <summary>切换报点模式后重置报点节奏，并立即按新模式（可能含独立活跃机制）重排下次活跃时刻</summary>
     void ApplyReportModeChange()
     {
         continuousTimerCount = 0;
         NextActivity();
     }
 
-    /// <summary>是否处于高峰时段（按北京时间 UTC+8 判断星期与小时，不依赖系统时区）</summary>
     bool IsPeakHour(DateTime now)
     {
         DateTime bj = now.ToUniversalTime().AddHours(8);
-        //节假日豁免：法定节假日（如国庆/春节假期）DeepSeek 按谷价计费，全天不抑制自主活跃
         if (Configuration.PeakHolidayExempt && GetHolidayName(bj.Date) != null)
             return false;
-        //星期过滤：未开启的星期任何时段都不算高峰（默认周一至周五；调休补班的周末不特殊处理）
         if ((Configuration.PeakDayBits & (1 << (int)bj.DayOfWeek)) == 0)
             return false;
         return Configuration.PeakHours.Any(range => range.Contains(bj.Hour));
     }
 
-    /// <summary>北京时间对应日期命中的节假日名称（未命中为 null）</summary>
     string? GetHolidayName(DateTime bjDate) =>
         Configuration.PeakHolidays?.FirstOrDefault(r => r.Contains(bjDate))?.Name;
 
-    /// <summary>北京时间今天命中的节假日名称（供 UI 显示，未命中为 null）</summary>
     public string? TodayHolidayName => GetHolidayName(DateTime.UtcNow.AddHours(8));
 
-    /// <summary>峰谷当前是否因节假日而豁免（供 UI 显示）</summary>
     public bool IsPeakExemptByHoliday =>
         Configuration.MasterPeakMode && Configuration.PeakModeEnabled
         && Configuration.PeakHolidayExempt && TodayHolidayName != null;
 
     #endregion
 
-    #region AI函数：模式开关
+    #region AI函数：专注学习模式（含黑盒低头触发联动）
+
+    public void SyncStudyModeTrigger(bool enable)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(CharacterName))
+                return;
+            string roleName = CharacterName;
+            string triggerDir = Path.Combine(Alife.Foundation.AlifePath.StorageFolderPath, "BlackBox", "triggers");
+            string triggerPath = Path.Combine(triggerDir, $"{roleName}.json");
+            if (!File.Exists(triggerPath))
+                return;
+
+            if (File.Exists(triggerPath))
+            {
+                string json = File.ReadAllText(triggerPath);
+                var node = JsonNode.Parse(json)?.AsArray();
+                if (node != null)
+                {
+                    bool modified = false;
+                    foreach (var item in node)
+                    {
+                        if (item is JsonObject obj)
+                        {
+                            string name = obj["Name"]?.GetValue<string>() ?? "";
+                            string id = obj["Id"]?.GetValue<string>() ?? "";
+                            if (name.Contains("学习模式低头30秒抓包") || id == "104d360f")
+                            {
+                                obj["Enabled"] = enable;
+                                obj["Paused"] = !enable;
+                                modified = true;
+                            }
+                        }
+                    }
+                    if (modified)
+                    {
+                        var opts = new JsonSerializerOptions
+                        {
+                            WriteIndented = true,
+                            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                        };
+                        File.WriteAllText(triggerPath, node.ToJsonString(opts));
+                    }
+                }
+            }
+
+            var engineType = Type.GetType("Alife.BlackBoxSuite.BlackBoxEngine, Alife.BlackBoxSuite")
+                ?? AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("Alife.BlackBoxSuite.BlackBoxEngine")).FirstOrDefault(t => t != null);
+            if (engineType != null)
+            {
+                var instance = engineType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                if (instance != null)
+                {
+                    var getRules = engineType.GetMethod("GetRoleRules", [typeof(string)]);
+                    var setRules = engineType.GetMethods().FirstOrDefault(m => m.Name == "SetRoleRules");
+                    if (getRules != null && setRules != null)
+                    {
+                        if (getRules.Invoke(instance, [roleName]) is System.Collections.IList rules)
+                        {
+                            foreach (var r in rules)
+                            {
+                                var rType = r.GetType();
+                                string rName = rType.GetProperty("Name")?.GetValue(r) as string ?? "";
+                                string rId = rType.GetProperty("Id")?.GetValue(r) as string ?? "";
+                                if (rName.Contains("学习模式低头30秒抓包") || rId == "104d360f")
+                                {
+                                    rType.GetProperty("Enabled")?.SetValue(r, enable);
+                                    rType.GetProperty("Paused")?.SetValue(r, !enable);
+                                }
+                            }
+                            setRules.Invoke(instance, [roleName, rules]);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "SyncStudyModeTrigger 动态同步低头规则异常");
+        }
+    }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("进入游戏陪伴模式：以固定间隔主动查看屏幕游戏画面并陪伴主人。当主人说「进入游戏模式/陪我打游戏/游戏陪伴」时使用。")]
+    [Description("进入专注学习模式：以专注阶梯自适应退避算法进行高能督导巡检，并开启【45+10】黄金节律。当主人说「进入学习模式/开始学习/督导我学习」时使用。")]
+    public void EnterStudyMode(
+        [Description("初始基础巡检间隔（秒），默认30秒")] int baseInterval = 30,
+        [Description("每轮专注递增秒数，默认50秒")] int stepSeconds = 50,
+        [Description("最大退避间隔封顶（秒），默认230秒")] int maxInterval = 230,
+        [Description("单轮专注目标时长（分钟），默认45分钟")] int sessionMinutes = 45,
+        [Description("单轮放风休息时长（分钟），默认10分钟")] int breakMinutes = 10)
+    {
+        Configuration.StudyModeEnabled = true;
+        SyncStudyModeTrigger(true);
+        Configuration.StudyBaseIntervalSeconds = Math.Max(10, baseInterval);
+        Configuration.StudyStepSeconds = Math.Max(1, stepSeconds);
+        Configuration.StudyMaxIntervalSeconds = Math.Max(Configuration.StudyBaseIntervalSeconds, maxInterval);
+        Configuration.StudySessionMinutes = Math.Max(1, sessionMinutes);
+        Configuration.StudyBreakMinutes = Math.Max(1, breakMinutes);
+        studyFocusLevel = 0;
+        studyPhaseStartTime = DateTime.Now;
+        isStudyBreakPhase = false;
+        SaveConfig();
+        nextActivityTime = DateTime.Now.AddSeconds(Configuration.StudyBaseIntervalSeconds);
+        lastScheduleTime = DateTime.Now;
+        interactor.Poke($"(已进入专注学习模式！节律 {Configuration.StudySessionMinutes}m+{Configuration.StudyBreakMinutes}m，巡检 {Configuration.StudyBaseIntervalSeconds}s +{Configuration.StudyStepSeconds}s 封顶 {Configuration.StudyMaxIntervalSeconds}s)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("转入学习放风休息阶段：开启10分钟放风计时，期间温和巡检免除清零紧逼。")]
+    public void StartStudyBreak([Description("放风休息时长（分钟），默认10分钟")] int breakMinutes = 10)
+    {
+        Configuration.StudyModeEnabled = true;
+        SyncStudyModeTrigger(false);
+        Configuration.StudyBreakMinutes = Math.Max(1, breakMinutes);
+        isStudyBreakPhase = true;
+        studyPhaseStartTime = DateTime.Now;
+        studyFocusLevel = 0;
+        SaveConfig();
+        int breakInterval = Math.Max(30, Configuration.StudyBreakIntervalSeconds);
+        nextActivityTime = DateTime.Now.AddSeconds(breakInterval);
+        lastScheduleTime = DateTime.Now;
+        interactor.Poke($"(已转入学习放风休息阶段 {Configuration.StudyBreakMinutes} 分钟)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("开启新一轮学习专注阶段：重置专注计时与阶梯，开启心流冲刺。")]
+    public void StartStudySession([Description("专注冲刺时长（分钟），默认45分钟")] int sessionMinutes = 45)
+    {
+        Configuration.StudyModeEnabled = true;
+        SyncStudyModeTrigger(true);
+        Configuration.StudySessionMinutes = Math.Max(1, sessionMinutes);
+        isStudyBreakPhase = false;
+        studyPhaseStartTime = DateTime.Now;
+        studyFocusLevel = 0;
+        SaveConfig();
+        int baseSec = Math.Max(10, Configuration.StudyBaseIntervalSeconds);
+        nextActivityTime = DateTime.Now.AddSeconds(baseSec);
+        lastScheduleTime = DateTime.Now;
+        interactor.Poke($"(已开启新一轮学习专注 {Configuration.StudySessionMinutes} 分钟，初始巡检 {baseSec}s)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("退出专注学习模式，恢复正常自主活动。")]
+    public void ExitStudyMode()
+    {
+        if (Configuration.StudyModeEnabled == false)
+        {
+            interactor.Poke("(当前未处于学习模式)");
+            return;
+        }
+        Configuration.StudyModeEnabled = false;
+        SyncStudyModeTrigger(false);
+        studyFocusLevel = 0;
+        studyPhaseStartTime = null;
+        isStudyBreakPhase = false;
+        SaveConfig();
+        ResetScheduling();
+        interactor.Poke("(已退出专注学习模式，恢复日常模式)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("重置学习专注阶梯（分心惩罚）：将专注等级清零，恢复基础间隔极限紧逼巡检；放风阶段豁免。")]
+    public void ResetStudyFocus([Description("清零原因（如：低头玩手机、发呆）")] string reason = "")
+    {
+        if (isStudyBreakPhase)
+        {
+            interactor.Poke("(当前处于放风休息阶段，暂不执行分心清零惩罚)");
+            return;
+        }
+        studyFocusLevel = 0;
+        int baseSec = Math.Max(10, Configuration.StudyBaseIntervalSeconds);
+        nextActivityTime = DateTime.Now.AddSeconds(baseSec);
+        lastScheduleTime = DateTime.Now;
+        interactor.Poke(string.IsNullOrWhiteSpace(reason)
+            ? $"(专注阶梯已清零，巡检重置为 {baseSec}s)"
+            : $"(抓包警告：因「{reason}」专注阶梯已清零，巡检重置为 {baseSec}s！)");
+    }
+
+    #endregion
+
+    #region AI函数：Track B 第二主轨（自建库 & 一键多开主任务模式）
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("创建一条可保存复用的第二主轨（Track B）任务：支持纯自建提醒，或直接多开主任务中的任意模式（如「默认」「学习模式」或自定义报点模式名称），且支持全部5种灵活计时策略。")]
+    public void CreateTrackBTask(
+        [Description("任务名称（如「喝水提醒」「副轨学习督学」）")] string name,
+        [Description("多开主任务模式名：留空=纯自建任务；填「默认」=多开官方默认报点；填「学习模式」=多开专注学习；或填自定义报点模式名称")] string? bindReportMode = null,
+        [Description("自定义提示词（自建任务必填；多开主模式时留空则直接复用主模式提示词）")] string prompt = "",
+        [Description("触发方式：Silent / Bubble / QQ / Poke，默认 Poke")] string triggerMode = "Poke",
+        [Description("计时策略：Exponential / Fixed / Linear / Sequence / DailyClock，默认 Fixed")] string timingMode = "Fixed",
+        [Description("基础间隔（秒），Fixed/Linear/Exponential 时生效，默认 900")] int intervalSeconds = 900,
+        [Description("线性步进秒数（Linear 时生效）")] int stepSeconds = 60,
+        [Description("最大间隔封顶秒数（0=不封顶）")] int maxIntervalSeconds = 0,
+        [Description("自定义时间序列（Sequence 时生效，如 \"60,180,600\" 或 \"1m,5m,15m\"）")] string? sequenceSeconds = null,
+        [Description("定点时刻表（DailyClock 时生效，如 \"09:00,12:00,18:30\" 或 \":00,:30\"）")] string? clockTimes = null,
+        [Description("活跃时段窗（如 \"08:00-23:00\"，留空=全天）")] string? activeTimeWindow = null,
+        [Description("最大触发次数（0=不限）")] int maxTimes = 0,
+        [Description("是否沿用被多开主模式自身的计时设置（仅 bindReportMode 非空时有效，默认 true）")] bool followBoundTiming = true)
+    {
+        name = name.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            interactor.Poke("(创建 Track B 任务失败：名称不能为空)");
+            return;
+        }
+        if (Configuration.TrackBTasks.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            interactor.Poke($"(已存在同名 Track B 任务「{name}」，可直接调用 <SwitchTrackBTask taskName=\"{name}\"/> 启动)");
+            return;
+        }
+
+        string? bound = NormalizeBoundModeName(bindReportMode);
+        TimingMode tm = ParseTimingMode(timingMode, TimingMode.Fixed);
+        var item = new TrackBTaskItem
+        {
+            Name = name,
+            BoundReportModeName = bound,
+            FollowBoundTiming = followBoundTiming,
+            Prompt = prompt.Trim(),
+            TriggerMode = NormalizeTrackBMode(triggerMode),
+            AutoLoop = maxTimes != 1,
+            MaxTimes = Math.Max(0, maxTimes),
+            TimingMode = tm,
+            IntervalSeconds = Math.Max(5, intervalSeconds),
+            StepSeconds = Math.Max(0, stepSeconds),
+            MaxIntervalSeconds = Math.Max(0, maxIntervalSeconds),
+            SequenceSeconds = string.IsNullOrWhiteSpace(sequenceSeconds) ? "300,600,900,1800" : sequenceSeconds.Trim(),
+            ClockTimes = string.IsNullOrWhiteSpace(clockTimes) ? "10:00,15:00,20:00" : clockTimes.Trim(),
+            ActiveTimeWindow = activeTimeWindow?.Trim() ?? "",
+        };
+        Configuration.TrackBTasks.Add(item);
+        SaveConfig();
+        interactor.Poke($"(已创建第二主轨任务「{name}」：{item.SummaryText}。可用 <SwitchTrackBTask taskName=\"{name}\"/> 随时并行激活)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("切换/启动第二主轨（Track B）：传入自建任务名，或直接传入「默认」「学习模式」或任意主报点模式名称一键多开并行；传空或「关闭」则停用第二主轨。")]
+    public void SwitchTrackBTask([Description("自建 Track B 任务名，或要多开的主模式名（默认/学习模式/自定义报点模式名）；留空/关闭=停用")] string taskName = "")
+    {
+        string s = taskName.Trim();
+        if (string.IsNullOrWhiteSpace(s) || s is "关闭" or "停止" or "off" or "none")
+        {
+            CompleteTrackBCore("指令关闭", fromUi: false);
+            return;
+        }
+        ActivateTrackBTarget(s, fromUi: false);
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("列出第二主轨（Track B）自建任务库、可多开的主任务模式及当前并行状态。")]
+    public void ListTrackBTasks()
+    {
+        StringBuilder sb = new();
+        var eff = ResolveTrackBEffective();
+        sb.AppendLine($"当前状态：{(Configuration.TrackBEnabled ? $"运行中 · {eff.SourceLabel} · {eff.TaskName}（{eff.TriggerMode}，下次 {TrackBNextActivityTime:HH:mm:ss}）" : "未运行")}");
+        sb.AppendLine("可多开主模式：默认（官方报点）、学习模式（专注督导）"
+            + (Configuration.CustomReportModes.Count > 0
+                ? "、" + string.Join("、", Configuration.CustomReportModes.Where(m => m.Enabled).Select(m => m.Name))
+                : ""));
+        if (Configuration.TrackBTasks.Count == 0)
+        {
+            sb.AppendLine("自建任务库：暂无");
+        }
+        else
+        {
+            sb.AppendLine("自建任务库：");
+            foreach (var t in Configuration.TrackBTasks)
+            {
+                bool active = Configuration.TrackBEnabled && string.Equals(Configuration.ActiveTrackBTaskName, t.Name, StringComparison.OrdinalIgnoreCase);
+                sb.AppendLine($"{(active ? "●" : "○")} {t.Name}（{t.SummaryText}）");
+            }
+        }
+        interactor.Poke(sb.ToString());
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("删除一条第二主轨（Track B）自建任务。")]
+    public void RemoveTrackBTask([Description("要删除的任务名称")] string name)
+    {
+        name = name.Trim();
+        var item = Configuration.TrackBTasks.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (item == null)
+        {
+            interactor.Poke($"(未找到 Track B 自建任务「{name}」)");
+            return;
+        }
+        bool wasActive = Configuration.TrackBEnabled && string.Equals(Configuration.ActiveTrackBTaskName, item.Name, StringComparison.OrdinalIgnoreCase);
+        Configuration.TrackBTasks.Remove(item);
+        if (wasActive)
+        {
+            Configuration.ActiveTrackBTaskName = null;
+            Configuration.TrackBEnabled = false;
+            TrackBNextActivityTime = null;
+        }
+        SaveConfig();
+        SaveTrackBState();
+        interactor.Poke($"(已删除 Track B 自建任务「{item.Name}」)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("快速启动或更新第二主动事件（Track B 并行主轨）。支持 Silent/Bubble/QQ/Poke、多开主模式(bindReportMode)及任意计时策略。")]
+    public void StartTrackB(
+        [Description("第二主轨任务名或关注事项（如「喝水提醒」；若设了 bindReportMode 可留作显示名）")] string task,
+        [Description("独立提醒间隔（分钟），默认沿用配置或15分钟")] int? intervalMinutes = null,
+        [Description("是否自动循环触发，默认true")] bool? autoLoop = null,
+        [Description("触发方式：Silent / Bubble / QQ / Poke")] string? mode = null,
+        [Description("最大触发次数（0=不限）")] int? maxTimes = null,
+        [Description("独立提醒间隔（秒，优先级高于分钟，最低5秒）")] int? intervalSeconds = null,
+        [Description("可选：多开主任务模式名称（如「默认」「学习模式」或自定义报点模式名）")] string? bindReportMode = null)
+    {
+        if (Configuration.MasterTrackBMode == false)
+        {
+            interactor.Poke("(第二主轨总开关已关闭)");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(task) && string.IsNullOrWhiteSpace(bindReportMode))
+        {
+            interactor.Poke("(任务名称或 bindReportMode 不能同时为空)");
+            return;
+        }
+
+        Configuration.ActiveTrackBTaskName = null;
+        Configuration.TrackBEnabled = true;
+        Configuration.TrackBBoundReportModeName = NormalizeBoundModeName(bindReportMode);
+        Configuration.TrackBFollowBoundTiming = string.IsNullOrWhiteSpace(bindReportMode) == false && intervalSeconds == null && intervalMinutes == null;
+        Configuration.TrackBTaskName = string.IsNullOrWhiteSpace(task) ? (bindReportMode ?? "自驱待办").Trim() : task.Trim();
+
+        if (intervalSeconds is > 0)
+        {
+            Configuration.TrackBTimingMode = TimingMode.Fixed;
+            Configuration.TrackBIntervalSeconds = Math.Clamp(intervalSeconds.Value, 5, 86400);
+        }
+        else if (intervalMinutes is > 0)
+        {
+            Configuration.TrackBTimingMode = TimingMode.Fixed;
+            Configuration.TrackBIntervalSeconds = Math.Clamp(intervalMinutes.Value * 60, 5, 86400);
+        }
+
+        if (autoLoop != null)
+            Configuration.TrackBAutoLoop = autoLoop.Value;
+        Configuration.TrackBTriggerMode = !string.IsNullOrWhiteSpace(mode)
+            ? NormalizeTrackBMode(mode)
+            : NormalizeTrackBMode(Configuration.TrackBTriggerMode);
+        if (maxTimes != null)
+            Configuration.TrackBMaxTimes = Math.Max(0, maxTimes.Value);
+
+        TrackBTriggeredCount = 0;
+        ClearTrackBAlert();
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+        (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, 0);
+        TrackBNextActivityTime = nextAt;
+
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveConfig();
+        SaveTrackBState();
+        interactor.Poke($"(已启动第二主轨 Track B：【{eff.TaskName}】({eff.SourceLabel})，模式={eff.TriggerMode}，节奏={TimingEngine.FormatSummary(eff.Timing)}，下次={nextAt:HH:mm:ss})");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("完成并关闭当前第二主动事件（Track B）。")]
+    public void CompleteTrackB([Description("完成说明（可选）")] string? remark = null)
+        => CompleteTrackBCore(remark, fromUi: false);
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("将当前第二主动事件（Track B）快捷顺延指定分钟数，立即重排挂件并持久化。")]
+    public void SnoozeTrackB([Description("顺延分钟数（1~1440，默认10）")] int minutes = 10)
+        => SnoozeTrackBCore(minutes, fromUi: false);
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("更新运行中第二主轨（Track B）的参数（名称/间隔/模式/次数/多开模式绑定）。")]
+    public void UpdateTrackB(
+        [Description("新任务名称")] string? task = null,
+        [Description("新间隔分钟")] int? intervalMinutes = null,
+        [Description("新模式：Silent/Bubble/QQ/Poke")] string? mode = null,
+        [Description("新最大次数")] int? maxTimes = null,
+        [Description("新间隔秒数")] int? intervalSeconds = null)
+    {
+        if (Configuration.TrackBEnabled == false)
+        {
+            interactor.Poke("(当前未运行第二主轨 Track B)");
+            return;
+        }
+        TrackBTaskItem? active = GetActiveTrackBTaskItem();
+        if (!string.IsNullOrWhiteSpace(task))
+        {
+            if (active != null) active.Name = task.Trim();
+            Configuration.TrackBTaskName = task.Trim();
+            if (active != null) Configuration.ActiveTrackBTaskName = active.Name;
+        }
+        if (intervalSeconds is > 0)
+        {
+            int sec = Math.Clamp(intervalSeconds.Value, 5, 86400);
+            if (active != null) { active.IntervalSeconds = sec; active.FollowBoundTiming = false; }
+            else { Configuration.TrackBIntervalSeconds = sec; Configuration.TrackBFollowBoundTiming = false; }
+        }
+        else if (intervalMinutes is > 0)
+        {
+            int sec = Math.Clamp(intervalMinutes.Value * 60, 5, 86400);
+            if (active != null) { active.IntervalSeconds = sec; active.FollowBoundTiming = false; }
+            else { Configuration.TrackBIntervalSeconds = sec; Configuration.TrackBFollowBoundTiming = false; }
+        }
+        if (!string.IsNullOrWhiteSpace(mode))
+        {
+            string m = NormalizeTrackBMode(mode);
+            if (active != null) active.TriggerMode = m;
+            Configuration.TrackBTriggerMode = m;
+        }
+        if (maxTimes != null)
+        {
+            int mx = Math.Max(0, maxTimes.Value);
+            if (active != null) active.MaxTimes = mx;
+            Configuration.TrackBMaxTimes = mx;
+        }
+
+        ClearTrackBAlert();
+        var eff = ResolveTrackBEffective();
+        CurrentTrackBTask = eff.TaskName;
+        CurrentTrackBSourceLabel = eff.SourceLabel;
+        CurrentTrackBMode = eff.TriggerMode;
+        CurrentTrackBMaxTimes = eff.MaxTimes;
+        (_, DateTime nextAt) = TimingEngine.ComputeNext(eff.Timing, TrackBTriggeredCount);
+        TrackBNextActivityTime = nextAt;
+        scheduleFingerprint = BuildScheduleFingerprint();
+        SaveConfig();
+        SaveTrackBState();
+        interactor.Poke($"(Track B 已更新：【{eff.TaskName}】模式={eff.TriggerMode}，节奏={TimingEngine.FormatSummary(eff.Timing)})");
+    }
+
+    #endregion
+
+    #region AI函数：连环催办轰炸（BombardMode）
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("启动连环催办轰炸（BombardMode）：按短间隔高频连续催办指定任务，达到 escalateRound 轮数时自动双轨升级直推 QQ 私聊 + 桌宠气泡，直到被 StopBombard 结束或打满轮数。")]
+    public void StartBombard(
+        [Description("催办任务名称（如「放下手机做真题」「立即抬头回话」）")] string task,
+        [Description("每轮轰炸的专属催促话术（可选）")] string? prompt = null,
+        [Description("每次轰炸间隔（秒，5~3600），留空用默认")] int? intervalSeconds = null,
+        [Description("最大轰炸轮数（0=无限循环），留空用默认")] int? maxRounds = null,
+        [Description("第几轮起升级为 QQ私聊 + 桌宠双轨强提示（0=不升级），留空用默认")] int? escalateRound = null)
+    {
+        if (Configuration.MasterBombardMode == false)
+        {
+            interactor.Poke("(连环催办轰炸总开关已关闭)");
+            return;
+        }
+        task = task.Trim();
+        if (string.IsNullOrWhiteSpace(task))
+        {
+            interactor.Poke("(催办任务名不能为空)");
+            return;
+        }
+
+        int iv = Math.Clamp(intervalSeconds ?? Configuration.BombardDefaultIntervalSeconds, 5, 3600);
+        int mr = Math.Max(0, maxRounds ?? Configuration.BombardDefaultMaxRounds);
+        int er = Math.Max(0, escalateRound ?? Configuration.BombardDefaultEscalateRound);
+
+        var item = new BombardTaskItem
+        {
+            Id = Guid.NewGuid().ToString("N")[..8],
+            TaskName = task,
+            Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim(),
+            IntervalSeconds = iv,
+            MaxRounds = mr,
+            EscalateRound = er,
+            CurrentRound = 0,
+            Status = BombardTaskStatus.Bombarding,
+            CreatedAt = DateTime.Now,
+            NextTriggerAt = DateTime.Now.AddSeconds(iv),
+        };
+        lock (bombardLock)
+            bombardTasks.Insert(0, item);
+        SaveBombardState();
+        interactor.Poke($"(已启动连环催办轰炸 [ID:{item.Id}]：「{task}」，每 {iv}s 一轮，上限 {(mr > 0 ? mr + "轮" : "无限")}，第 {er} 轮双轨升级)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("停止指定的连环催办轰炸任务（按 taskId 或任务名关键词匹配）。当确认主人已执行目标行为时立即调用。")]
+    public void StopBombard(
+        [Description("轰炸任务 ID（优先）或名称关键词；留空则停止最新一条活跃催办")] string? taskId = null,
+        [Description("停止原因/解决备注（可选）")] string? reason = null)
+    {
+        int stopped = 0;
+        List<string> names = [];
+        lock (bombardLock)
+        {
+            var actives = bombardTasks.Where(t => t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending).ToList();
+            IEnumerable<BombardTaskItem> hits = string.IsNullOrWhiteSpace(taskId)
+                ? actives.Take(1)
+                : actives.Where(t => string.Equals(t.Id, taskId.Trim(), StringComparison.OrdinalIgnoreCase)
+                    || t.TaskName.Contains(taskId.Trim(), StringComparison.OrdinalIgnoreCase));
+            foreach (var h in hits)
+            {
+                h.Status = BombardTaskStatus.Resolved;
+                h.ResolveReason = string.IsNullOrWhiteSpace(reason) ? "目标达成" : reason.Trim();
+                stopped++;
+                names.Add($"{h.TaskName}({h.Id})");
+            }
+        }
+        if (stopped > 0)
+            SaveBombardState();
+        interactor.Poke(stopped > 0
+            ? $"(已终止连环催办 {stopped} 项：{string.Join("、", names)})"
+            : "(未找到匹配的活跃连环催办任务)");
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("列出当前所有活跃中的连环催办轰炸任务。")]
+    public void ListBombardTasks()
+    {
+        var snap = GetBombardTasksSnapshot();
+        var actives = snap.Where(t => t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending).ToList();
+        if (actives.Count == 0)
+        {
+            interactor.Poke("(当前没有任何进行中的连环催办轰炸任务)");
+            return;
+        }
+        StringBuilder sb = new($"当前进行中的连环催办 ({actives.Count} 项)：\n");
+        foreach (var t in actives)
+        {
+            double rem = Math.Max(0, (t.NextTriggerAt - DateTime.Now).TotalSeconds);
+            sb.AppendLine($"- [{t.Id}] {t.TaskName} | 轮次 {t.CurrentRound}/{(t.MaxRounds > 0 ? t.MaxRounds.ToString() : "∞")} | 每{t.IntervalSeconds}s | 下轮 {rem:0}s 后");
+        }
+        interactor.Poke(sb.ToString());
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("一键停止并清理全部正在进行的连环催办轰炸任务。")]
+    public void ClearAllBombard()
+    {
+        int stopped = 0;
+        lock (bombardLock)
+        {
+            foreach (var t in bombardTasks)
+            {
+                if (t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending)
+                {
+                    t.Status = BombardTaskStatus.Stopped;
+                    t.ResolveReason = "AI 一键全部清空";
+                    stopped++;
+                }
+            }
+        }
+        if (stopped > 0)
+            SaveBombardState();
+        interactor.Poke($"(已全部终止 {stopped} 项活跃连环催办任务)");
+    }
+
+    #endregion
+
+    #region AI函数：游戏 / 睡眠 / 勿扰 / 撒娇 / 峰谷 / 间隔
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("进入游戏陪伴模式：以固定间隔主动查看屏幕游戏画面并陪伴主人。")]
     public void EnterGameMode([Description("Poke间隔（秒），默认60秒")] int intervalSeconds = 60)
     {
         Configuration.GameModeEnabled = true;
@@ -1238,42 +2533,32 @@ public class SystemEventBoostService(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("进入睡眠模式：设定时间内不再主动活动，到点会自动睡醒。支持指定唤醒时间、指定时长、或等待主人发消息唤醒。当主人说「我要睡觉了/晚安/明天X点叫我」时使用。")]
+    [Description("进入睡眠模式：设定时间内不再主动活动，到点会自动睡醒。支持指定唤醒时间、指定时长、或等待主人发消息唤醒。")]
     public void GoSleep(
-        [Description("唤醒时间：ISO-8601（2026-11-24T07:00:00）、\"2026-11-24 07:00\"、或 \"07:00\"（今天该时刻，已过则按明天）；也支持 \"90m\"/\"2h\" 表示多少分钟/小时后")] string? wakeupTime = null,
-        [Description("睡眠时长（分钟），未提供唤醒时间时生效；两者都没有则使用默认睡眠时长")] int? durationMinutes = null,
-        [Description("true=一直睡到主人发消息才唤醒（仅在既没给唤醒时间、也没给时长时生效）")] bool waitForUser = false)
+        [Description("唤醒时间：ISO-8601、\"2026-11-24 07:00\"、\"07:00\"、或 \"90m\"/\"2h\"")] string? wakeupTime = null,
+        [Description("睡眠时长（分钟）")] int? durationMinutes = null,
+        [Description("true=一直睡到主人发消息才唤醒（仅未给时间和时长时生效）")] bool waitForUser = false)
     {
         DateTime? wake = ParseWakeupTime(wakeupTime);
         bool invalidTime = string.IsNullOrWhiteSpace(wakeupTime) == false && wake == null;
-
         if (wake == null && durationMinutes is > 0)
             wake = DateTime.Now.AddMinutes(durationMinutes.Value);
-        //只有在「完全没给时间」时才进入等待主人消息模式：
-        //旧版只要 waitForUser=true 就会丢掉 wakeupTime，AI 一旦同时输出这两个参数就永远等不到自动睡醒。
+
         bool usedDefaultDuration = false;
         if (wake == null && waitForUser == false)
         {
-            wake = DateTime.Now.AddHours(Configuration.SleepDefaultHours)
-                .AddMinutes(Configuration.SleepDefaultMinutes);
+            wake = DateTime.Now.AddHours(Configuration.SleepDefaultHours).AddMinutes(Configuration.SleepDefaultMinutes);
             usedDefaultDuration = true;
         }
-
-        //给的时间已过（例如模型算错日期）：立即醒来，而不是傻等一个永远不会到的时刻
         if (wake != null && wake.Value <= DateTime.Now)
-        {
-            Console.WriteLine($"[主动事件增强] 唤醒时间已过（{wake:yyyy-MM-dd HH:mm}），按立即醒来处理：[{CharacterName}]");
             wake = DateTime.Now.AddSeconds(2);
-        }
-
-        //睡眠会绝对压制一切主动报点/步骤提醒，工作模式继续跑只会在睡眠中弹进度催促，先收起
         if (workPhase != WorkPhase.None)
             FinishWorkMode(autoReport: false);
 
         sleepWaitForUser = wake == null;
         sleepUntil = wake;
         sleepWakePending = false;
-        nextActivityTime = DateTime.Now.AddSeconds(10); //睡眠期间由 TickSleep/TickActivity 持续轮询刷新
+        nextActivityTime = DateTime.Now.AddSeconds(10);
 
         StringBuilder sb = new();
         sb.Append(sleepWaitForUser
@@ -1282,57 +2567,39 @@ public class SystemEventBoostService(
         sb.Append("睡眠期间不会主动打扰，群聊消息也会静默处理)");
         if (invalidTime)
             sb.Append(usedDefaultDuration
-                ? $"\n(注意：唤醒时间「{wakeupTime}」无法识别，已改用默认睡眠时长 {Configuration.SleepDefaultHours} 小时 {Configuration.SleepDefaultMinutes} 分钟；下次请用 ISO-8601、yyyy-MM-dd HH:mm、HH:mm 或 90m/2h 这类格式)"
-                : $"\n(注意：唤醒时间「{wakeupTime}」无法识别，本次已改为等待主人发消息唤醒；下次请用 ISO-8601、yyyy-MM-dd HH:mm、HH:mm 或 90m/2h 这类格式)");
+                ? $"\n(注意：唤醒时间「{wakeupTime}」无法识别，已改用默认睡眠时长)"
+                : $"\n(注意：唤醒时间「{wakeupTime}」无法识别，已改为等待主人发消息唤醒)");
         interactor.Poke(sb.ToString());
     }
 
-    /// <summary>
-    /// 解析唤醒时间，容忍模型常见的几种写法：
-    /// ISO-8601 / "yyyy-MM-dd HH:mm" / 纯时刻 "HH:mm"（已过则按明天） / 相对时长 "90m"、"2h"、"1h30m"。
-    /// 解析失败返回 null（由调用方决定回退默认时长并提示 AI）。
-    /// </summary>
     static DateTime? ParseWakeupTime(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
             return null;
         text = text.Trim();
-
-        //相对时长
+        var match = System.Text.RegularExpressions.Regex.Match(text, @"^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (match.Success && (match.Groups[1].Success || match.Groups[2].Success))
         {
-            System.Text.RegularExpressions.Match match =
-                System.Text.RegularExpressions.Regex.Match(text, @"^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (match.Success && (match.Groups[1].Success || match.Groups[2].Success))
-            {
-                int hours = match.Groups[1].Success ? int.Parse(match.Groups[1].Value) : 0;
-                int minutes = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : 0;
-                if (hours + minutes > 0)
-                    return DateTime.Now.AddHours(hours).AddMinutes(minutes);
-            }
+            int hours = match.Groups[1].Success ? int.Parse(match.Groups[1].Value) : 0;
+            int minutes = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : 0;
+            if (hours + minutes > 0)
+                return DateTime.Now.AddHours(hours).AddMinutes(minutes);
         }
-
-        //裸数字：按分钟理解（模型偶尔会把时长塞进 wakeupTime）
         if (int.TryParse(text, out int bareMinutes) && bareMinutes > 0)
             return DateTime.Now.AddMinutes(bareMinutes);
-
-        //纯时刻：今天该时刻，已过则明天
         if (DateTime.TryParseExact(text, ["H:mm", "HH:mm", "H:mm:ss", "HH:mm:ss"],
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime timeOnly))
         {
             DateTime today = DateTime.Today.Add(timeOnly.TimeOfDay);
             return today > DateTime.Now ? today : today.AddDays(1);
         }
-
-        //完整日期时间
         if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime parsed)
             || DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out parsed))
             return parsed;
-
         return null;
     }
 
-    /// <summary>清空睡眠状态（不发任何提示，提示由调用方决定是否附加）</summary>
     void EndSleepState()
     {
         sleepUntil = null;
@@ -1341,20 +2608,17 @@ public class SystemEventBoostService(
 
     [XmlFunction(FunctionMode.OneShot)]
     [Description("立即唤醒，恢复正常自主活动。")]
-    public void WakeUp()
-    {
-        WakeUp(silent: false);
-    }
+    public void WakeUp() => WakeUp(silent: false);
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("开启勿扰模式：自主活动但不打扰主人（禁止使用speak/qchat等打扰标签）。当主人说「别吵我/勿扰/安静点」时使用。")]
-    public void EnableDoNotDisturb([Description("自定义允许AI自主做的事，逗号分隔。留空用默认预设")] string? actions = null)
+    [Description("开启勿扰模式：自主活动但不打扰主人（禁止使用speak/qchat等打扰标签）。")]
+    public void EnableDoNotDisturb([Description("允许AI自主做的事，逗号分隔")] string? actions = null)
     {
         Configuration.DndModeEnabled = true;
         if (string.IsNullOrWhiteSpace(actions) == false)
             Configuration.DndAllowedActions = actions.Trim();
         SaveConfig();
-        interactor.Poke($"(已开启勿扰模式。你可以自主做这些事：{Configuration.DndAllowedActions}，但绝对不要打扰主人)");
+        interactor.Poke($"(已开启勿扰模式。可自主做：{Configuration.DndAllowedActions}，绝不打扰主人)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
@@ -1377,7 +2641,7 @@ public class SystemEventBoostService(
         SaveConfig();
         nextActivityTime = DateTime.Now.AddSeconds(Configuration.CuteMinIntervalSeconds);
         lastScheduleTime = DateTime.Now;
-        interactor.Poke($"(已开启撒娇模式，将更主动地粘着主人！最短活跃间隔 {Configuration.CuteMinIntervalSeconds} 秒)");
+        interactor.Poke($"(已开启撒娇模式，最短活跃间隔 {Configuration.CuteMinIntervalSeconds} 秒)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
@@ -1387,31 +2651,31 @@ public class SystemEventBoostService(
         Configuration.CuteModeEnabled = false;
         SaveConfig();
         NextActivity();
-        interactor.Poke("(已关闭撒娇模式，恢复正常活跃节奏)");
+        interactor.Poke("(已关闭撒娇模式)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("切换DeepSeek峰谷模式：高峰时段（默认北京时间9-12点、14-18点，周一至周五；法定节假日自动豁免）自动停止自主活跃以节省资源。")]
+    [Description("切换DeepSeek峰谷模式：高峰时段自动停止自主活跃。")]
     public void SetPeakMode(bool enabled)
     {
         Configuration.PeakModeEnabled = enabled;
         SaveConfig();
         NextActivity();
-        interactor.Poke(enabled ? "(已开启峰谷模式，高峰时段将停止自主活跃)" : "(已关闭峰谷模式，任何时段都可以自主活跃)");
+        interactor.Poke(enabled ? "(已开启峰谷模式)" : "(已关闭峰谷模式)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("自主调整你的活跃间隔（周期报点的基础间隔，秒），最短20秒。若当前激活的自定义报点模式开启了独立活跃机制，则调整的是该模式自己的间隔。")]
-    public void SetActiveInterval([Description("间隔秒数，不得低于20")] int intervalSeconds)
+    [Description("自主调整基础活跃间隔（秒），最短5秒；若当前自定义模式开启了独立计时则调整该模式。")]
+    public void SetActiveInterval([Description("间隔秒数，不得低于5")] int intervalSeconds)
     {
-        int seconds = Math.Max(20, intervalSeconds);
+        int seconds = Math.Max(5, intervalSeconds);
         CustomReportMode? mode = GetActiveReportMode();
         if (mode is { IndependentActivity: true })
         {
             mode.IntervalSeconds = seconds;
             SaveConfig();
             ApplyReportModeChange();
-            interactor.Poke($"(已将报点模式「{mode.Name}」的独立活跃间隔调整为 {seconds} 秒)");
+            interactor.Poke($"(已将报点模式「{mode.Name}」的基础间隔调整为 {seconds} 秒)");
             return;
         }
         Configuration.UpdateInterval = seconds;
@@ -1420,19 +2684,61 @@ public class SystemEventBoostService(
         interactor.Poke($"(已将活跃间隔调整为 {seconds} 秒)");
     }
 
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("灵活设置全局默认报点计时策略（支持 Exponential指数 / Fixed固定 / Linear线性 / Sequence序列 / DailyClock定点时刻表，以及活跃时段窗与互动免重置开关）。")]
+    public void SetGlobalTiming(
+        [Description("计时策略：Exponential / Fixed / Linear / Sequence / DailyClock")] string timingMode = "Exponential",
+        [Description("基础间隔（秒，最低5秒）")] int? intervalSeconds = null,
+        [Description("随机偏移（秒）")] int? randomOffsetSeconds = null,
+        [Description("指数倍数（Exponential 时生效）")] int? intervalMultiplier = null,
+        [Description("最大翻倍次数（Exponential 时生效）")] int? maxRetryCount = null,
+        [Description("每轮递增秒数（Linear 时生效）")] int? stepSeconds = null,
+        [Description("最大间隔封顶秒数（0=不封顶）")] int? maxIntervalSeconds = null,
+        [Description("逗号时间序列（Sequence 时生效，如 \"30,60,180,300\" 或 \"1m,5m,15m\"）")] string? sequenceSeconds = null,
+        [Description("序列到末尾是否从头循环（Sequence 时生效）")] bool? sequenceLoop = null,
+        [Description("定点时刻表（DailyClock 时生效，如 \"08:30,12:00,18:00\" 或 \":00,:30\"）")] string? clockTimes = null,
+        [Description("允许活跃时间窗（如 \"08:00-23:00\"，留空清空限制）")] string? activeTimeWindow = null,
+        [Description("互动时是否重置倒计时（默认true；设为false则不因聊天打断报点节奏）")] bool? resetOnInteraction = null)
+    {
+        Configuration.UpdateTimingMode = ParseTimingMode(timingMode, Configuration.UpdateTimingMode);
+        if (intervalSeconds is > 0) Configuration.UpdateInterval = Math.Max(5, intervalSeconds.Value);
+        if (randomOffsetSeconds != null) Configuration.UpdateRandomOffset = Math.Max(0, randomOffsetSeconds.Value);
+        if (intervalMultiplier is > 0) Configuration.UpdateIntervalMultiplier = Math.Max(1, intervalMultiplier.Value);
+        if (maxRetryCount != null) Configuration.UpdateMaxRetryCount = Math.Clamp(maxRetryCount.Value, 0, 20);
+        if (stepSeconds != null) Configuration.UpdateStepSeconds = Math.Max(0, stepSeconds.Value);
+        if (maxIntervalSeconds != null) Configuration.UpdateMaxIntervalSeconds = Math.Max(0, maxIntervalSeconds.Value);
+        if (sequenceSeconds != null) Configuration.UpdateSequenceSeconds = sequenceSeconds.Trim();
+        if (sequenceLoop != null) Configuration.UpdateSequenceLoop = sequenceLoop.Value;
+        if (clockTimes != null) Configuration.UpdateClockTimes = clockTimes.Trim();
+        if (activeTimeWindow != null) Configuration.UpdateActiveTimeWindow = activeTimeWindow.Trim();
+        if (resetOnInteraction != null) Configuration.ResetCountdownOnUserMessage = resetOnInteraction.Value;
+
+        SaveConfig();
+        ApplyReportModeChange();
+        interactor.Poke($"(全局周期报点计时策略已更新：{TimingEngine.FormatSummary(Configuration.GlobalTimingSpec())})");
+    }
+
     #endregion
 
-    #region AI函数：报点模式
+    #region AI函数：报点模式（支持 5 种灵活计时策略）
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("创建自定义报点模式：用你自定义的提示词替换周期报点文本；不传间隔参数时沿用全局活跃机制，传入间隔参数则该模式拥有独立的报点节奏。创建后可切换到该模式。")]
+    [Description("创建自定义报点模式：替换周期报点提示词，并支持独立配置 Exponential/Fixed/Linear/Sequence/DailyClock 五种灵活计时策略、活跃时段窗与互动免重置。")]
     public void CreateReportMode(
-        [Description("模式名称，如「学习模式」「新闻模式」")] string name,
-        [Description("周期报点提示词，到点后引导你做什么，如「如果你手头没重要的事，就去看看新闻或学习点新东西，保持安静」")] string prompt,
-        [Description("可选：该模式的独立报点间隔（秒，最短10秒）。传了即为该模式开启独立活跃机制；不传则沿用全局活跃机制")] int? intervalSeconds = null,
-        [Description("可选：独立活跃机制的随机偏移（秒），默认沿用全局")] int? randomOffsetSeconds = null,
-        [Description("可选：独立活跃机制的间隔倍数，默认沿用全局")] int? intervalMultiplier = null,
-        [Description("可选：独立活跃机制的最大翻倍次数，默认沿用全局")] int? maxRetryCount = null)
+        [Description("模式名称")] string name,
+        [Description("周期报点提示词")] string prompt,
+        [Description("独立基础间隔（秒，最低5秒）；传了计时参数即自动开启独立机制")] int? intervalSeconds = null,
+        [Description("随机偏移（秒）")] int? randomOffsetSeconds = null,
+        [Description("指数倍数")] int? intervalMultiplier = null,
+        [Description("最大翻倍次数")] int? maxRetryCount = null,
+        [Description("计时策略：Exponential / Fixed / Linear / Sequence / DailyClock")] string? timingMode = null,
+        [Description("线性步进秒数（Linear 时生效）")] int? stepSeconds = null,
+        [Description("最大间隔封顶秒数（0=不封顶）")] int? maxIntervalSeconds = null,
+        [Description("逗号序列（Sequence 时生效，如 \"30,60,180,300\"）")] string? sequenceSeconds = null,
+        [Description("序列到末项是否循环")] bool? sequenceLoop = null,
+        [Description("定点时刻表（DailyClock 时生效，如 \"09:00,14:00\"）")] string? clockTimes = null,
+        [Description("允许活跃时间窗（如 \"08:00-23:00\"）")] string? activeTimeWindow = null,
+        [Description("互动时是否重置倒计时（留空跟随全局，false=不重置）")] bool? resetOnInteraction = null)
     {
         name = name.Trim();
         if (string.IsNullOrWhiteSpace(name))
@@ -1442,69 +2748,94 @@ public class SystemEventBoostService(
         }
         if (Configuration.CustomReportModes.Any(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)))
         {
-            interactor.Poke($"(已存在同名报点模式「{name}」，如需修改请先删除，或用<{nameof(SetReportModeActivity)}>调整其活跃机制)");
+            interactor.Poke($"(已存在同名报点模式「{name}」，可用 <{nameof(SetReportModeActivity)}/> 调整)");
             return;
         }
 
         CustomReportMode mode = new() { Name = name, Prompt = prompt.Trim() };
         bool independent = intervalSeconds is > 0
-            || randomOffsetSeconds != null || intervalMultiplier != null || maxRetryCount != null;
+            || randomOffsetSeconds != null || intervalMultiplier != null || maxRetryCount != null
+            || !string.IsNullOrWhiteSpace(timingMode) || stepSeconds != null || maxIntervalSeconds != null
+            || !string.IsNullOrWhiteSpace(sequenceSeconds) || sequenceLoop != null
+            || !string.IsNullOrWhiteSpace(clockTimes) || !string.IsNullOrWhiteSpace(activeTimeWindow)
+            || resetOnInteraction != null;
+
         if (independent)
         {
             mode.IndependentActivity = true;
-            mode.IntervalSeconds = Math.Max(10, intervalSeconds ?? Configuration.UpdateInterval);
+            mode.TimingMode = ParseTimingMode(timingMode, TimingMode.Exponential);
+            mode.IntervalSeconds = Math.Max(5, intervalSeconds ?? Configuration.UpdateInterval);
             mode.RandomOffsetSeconds = Math.Max(0, randomOffsetSeconds ?? Configuration.UpdateRandomOffset);
             mode.IntervalMultiplier = Math.Max(1, intervalMultiplier ?? Configuration.UpdateIntervalMultiplier);
             mode.MaxRetryCount = Math.Clamp(maxRetryCount ?? Configuration.UpdateMaxRetryCount, 0, 20);
+            mode.StepSeconds = Math.Max(0, stepSeconds ?? 30);
+            mode.MaxIntervalSeconds = Math.Max(0, maxIntervalSeconds ?? 0);
+            if (!string.IsNullOrWhiteSpace(sequenceSeconds)) mode.SequenceSeconds = sequenceSeconds.Trim();
+            if (sequenceLoop != null) mode.SequenceLoop = sequenceLoop.Value;
+            if (!string.IsNullOrWhiteSpace(clockTimes)) mode.ClockTimes = clockTimes.Trim();
+            if (!string.IsNullOrWhiteSpace(activeTimeWindow)) mode.ActiveTimeWindow = activeTimeWindow.Trim();
+            mode.ResetOnInteraction = resetOnInteraction;
         }
 
         Configuration.CustomReportModes.Add(mode);
         SaveConfig();
-        interactor.Poke(independent
-            ? $"(已创建报点模式「{name}」，独立活跃机制：{mode.ActivityText}。当前仍使用原报点，需要时可用<{nameof(SwitchReportMode)}>切换)"
-            : $"(已创建报点模式「{name}」，沿用全局活跃机制。当前仍使用原报点，需要时可用<{nameof(SwitchReportMode)}>切换)");
+        interactor.Poke($"(已创建报点模式「{name}」：{mode.ActivityText}。可用 <{nameof(SwitchReportMode)}/> 切换)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("调整已有自定义报点模式的活跃机制（是否独立计时及其间隔参数）。每个模式的报点时间互相独立。")]
+    [Description("调整已有自定义报点模式的独立计时机制与策略（5种模式全支持）。")]
     public void SetReportModeActivity(
         [Description("报点模式名称")] string name,
-        [Description("是否启用独立活跃机制：true=该模式按自己的间隔独立计时；false=沿用全局活跃机制")] bool independent,
-        [Description("基础间隔（秒），最短10秒，独立时生效")] int intervalSeconds = 90,
+        [Description("是否启用独立活跃机制")] bool independent,
+        [Description("基础间隔（秒）")] int intervalSeconds = 90,
         [Description("随机偏移（秒）")] int randomOffsetSeconds = 30,
-        [Description("间隔倍数")] int intervalMultiplier = 3,
-        [Description("最大翻倍次数")] int maxRetryCount = 4)
+        [Description("指数倍数")] int intervalMultiplier = 3,
+        [Description("最大翻倍次数")] int maxRetryCount = 4,
+        [Description("计时策略：Exponential / Fixed / Linear / Sequence / DailyClock")] string? timingMode = null,
+        [Description("线性步进秒数")] int? stepSeconds = null,
+        [Description("最大间隔封顶秒数")] int? maxIntervalSeconds = null,
+        [Description("自定义逗号序列")] string? sequenceSeconds = null,
+        [Description("序列是否循环")] bool? sequenceLoop = null,
+        [Description("定点时刻表")] string? clockTimes = null,
+        [Description("允许活跃时间窗")] string? activeTimeWindow = null,
+        [Description("互动时是否重置（null跟随全局）")] bool? resetOnInteraction = null)
     {
         name = name.Trim();
         CustomReportMode? mode = Configuration.CustomReportModes.FirstOrDefault(
             m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase));
         if (mode == null)
         {
-            interactor.Poke($"(未找到报点模式「{name}」，可先用<{nameof(CreateReportMode)}>创建)");
+            interactor.Poke($"(未找到报点模式「{name}」)");
             return;
         }
 
         mode.IndependentActivity = independent;
         if (independent)
         {
-            mode.IntervalSeconds = Math.Max(10, intervalSeconds);
+            if (!string.IsNullOrWhiteSpace(timingMode))
+                mode.TimingMode = ParseTimingMode(timingMode, mode.TimingMode);
+            mode.IntervalSeconds = Math.Max(5, intervalSeconds);
             mode.RandomOffsetSeconds = Math.Max(0, randomOffsetSeconds);
             mode.IntervalMultiplier = Math.Max(1, intervalMultiplier);
             mode.MaxRetryCount = Math.Clamp(maxRetryCount, 0, 20);
+            if (stepSeconds != null) mode.StepSeconds = Math.Max(0, stepSeconds.Value);
+            if (maxIntervalSeconds != null) mode.MaxIntervalSeconds = Math.Max(0, maxIntervalSeconds.Value);
+            if (!string.IsNullOrWhiteSpace(sequenceSeconds)) mode.SequenceSeconds = sequenceSeconds.Trim();
+            if (sequenceLoop != null) mode.SequenceLoop = sequenceLoop.Value;
+            if (!string.IsNullOrWhiteSpace(clockTimes)) mode.ClockTimes = clockTimes.Trim();
+            if (activeTimeWindow != null) mode.ActiveTimeWindow = activeTimeWindow.Trim();
+            if (resetOnInteraction != null) mode.ResetOnInteraction = resetOnInteraction;
         }
         SaveConfig();
-        //若调整的正是当前激活的模式，立即按新节奏重排下次活跃
         if (string.Equals(Configuration.ActiveReportModeName, mode.Name, StringComparison.OrdinalIgnoreCase))
             ApplyReportModeChange();
 
-        interactor.Poke(independent
-            ? $"(已将报点模式「{mode.Name}」设为独立活跃机制：{mode.ActivityText})"
-            : $"(已将报点模式「{mode.Name}」改为沿用全局活跃机制)");
+        interactor.Poke($"(已更新报点模式「{mode.Name}」：{mode.ActivityText})");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("切换周期报点模式：切换到指定自定义模式，或传「默认/官方」切回默认官方报点。提示词随之改变；若目标模式开启了独立活跃机制，报点节奏也随该模式切换。")]
-    public void SwitchReportMode([Description("报点模式名称；传「默认」「官方」或留空则切回默认官方报点")] string modeName = "")
+    [Description("切换周期报点模式：切换到指定自定义模式，或传「默认/官方」切回默认官方报点。")]
+    public void SwitchReportMode([Description("报点模式名称；传「默认」「官方」或留空切回官方")] string modeName = "")
     {
         modeName = modeName.Trim();
         if (string.IsNullOrWhiteSpace(modeName)
@@ -1522,7 +2853,7 @@ public class SystemEventBoostService(
             m => m.Enabled && string.Equals(m.Name, modeName, StringComparison.OrdinalIgnoreCase));
         if (mode == null)
         {
-            interactor.Poke($"(未找到启用的报点模式「{modeName}」，可先使用<{nameof(CreateReportMode)}>创建)");
+            interactor.Poke($"(未找到启用的报点模式「{modeName}」)");
             return;
         }
         Configuration.ActiveReportModeName = mode.Name;
@@ -1532,26 +2863,24 @@ public class SystemEventBoostService(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("列出所有报点模式（含默认官方与自定义）、各自的活跃机制，并标注当前激活的模式。")]
+    [Description("列出所有报点模式及其灵活计时策略。")]
     public void ListReportModes()
     {
         StringBuilder sb = new();
-        string globalText = $"全局 {Math.Max(10, Configuration.UpdateInterval)}s±{Math.Max(0, Configuration.UpdateRandomOffset)}"
-            + $" ×{Math.Max(1, Configuration.UpdateIntervalMultiplier)}^{Math.Clamp(Configuration.UpdateMaxRetryCount, 0, 20)}";
+        string globalText = TimingEngine.FormatSummary(Configuration.GlobalTimingSpec());
         bool activeIsDefault = string.IsNullOrWhiteSpace(Configuration.ActiveReportModeName)
             || Configuration.CustomReportModes.All(m => !string.Equals(m.Name, Configuration.ActiveReportModeName, StringComparison.OrdinalIgnoreCase));
         sb.AppendLine(activeIsDefault ? $"● 默认官方报点（当前，{globalText}）" : $"○ 默认官方报点（{globalText}）");
         foreach (CustomReportMode mode in Configuration.CustomReportModes)
         {
             bool active = string.Equals(mode.Name, Configuration.ActiveReportModeName, StringComparison.OrdinalIgnoreCase);
-            string activity = mode.IndependentActivity ? $"，{mode.ActivityText}" : "，沿用全局";
-            sb.AppendLine($"{(active ? "●" : "○")} {mode.Name}{activity}{(mode.Enabled ? "" : "（已停用）")}：{mode.Prompt}");
+            sb.AppendLine($"{(active ? "●" : "○")} {mode.Name}，{mode.ActivityText}{(mode.Enabled ? "" : "（已停用）")}：{mode.Prompt}");
         }
         interactor.Poke(sb.ToString());
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("删除自定义报点模式；若删除的是当前激活模式，将自动回退默认官方报点。")]
+    [Description("删除自定义报点模式。")]
     public void RemoveReportMode([Description("要删除的报点模式名称")] string name)
     {
         name = name.Trim();
@@ -1571,7 +2900,7 @@ public class SystemEventBoostService(
             ApplyReportModeChange();
         else
             NextActivity();
-        interactor.Poke($"(已删除报点模式「{mode.Name}」{(wasActive ? "，报点已回退默认官方" : "")})");
+        interactor.Poke($"(已删除报点模式「{mode.Name}」{(wasActive ? "，已回退默认官方" : "")})");
     }
 
     #endregion
@@ -1579,16 +2908,17 @@ public class SystemEventBoostService(
     #region AI函数：定时任务
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("创建一条循环定时任务：每天（或指定星期几）在固定时分触发，让AI提醒主人或自主做某事。")]
+    [Description("创建一条循环定时任务：每天（或指定星期几）在固定时分触发。")]
     public void CreateScheduledTask(
-        [Description("任务名称，如「早安问候」")] string name,
-        [Description("触发时要求AI做的事，如「跟主人说早安，要精神一点」")] string message,
+        [Description("任务名称")] string name,
+        [Description("触发内容")] string message,
         [Description("触发小时（0-23）")] int hour,
         [Description("触发分钟（0-59）")] int minute,
-        [Description("星期几（1=周一...7=周日，多个用英文逗号分隔如\"1,3,5\"，留空=每天）")] string? daysOfWeek = null)
+        [Description("星期几（1=周一...7=周日，留空=每天）")] string? daysOfWeek = null)
     {
         int bits = ParseDayBits(daysOfWeek);
-        Configuration.ScheduledTasks.Add(new ScheduledTask {
+        Configuration.ScheduledTasks.Add(new ScheduledTask
+        {
             Name = name,
             Message = message,
             Type = ScheduledTaskType.Recurring,
@@ -1602,11 +2932,11 @@ public class SystemEventBoostService(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("创建一条临时定时任务：N分钟（或N小时后）触发一次，提醒或让AI自主做某事；触发后任务会自动删除，无需手动清理。")]
+    [Description("创建一条临时定时任务：N分钟后触发一次，触发后自动删除。")]
     public void CreateOneTimeTask(
         [Description("任务名称")] string name,
-        [Description("触发时要求AI做的事")] string message,
-        [Description("多少分钟后触发（如30=30分钟后，120=2小时后）")] int afterMinutes)
+        [Description("触发内容")] string message,
+        [Description("多少分钟后触发")] int afterMinutes)
     {
         afterMinutes = Math.Max(1, afterMinutes);
         ScheduledTask task = new()
@@ -1617,7 +2947,6 @@ public class SystemEventBoostService(
             TriggerTimeUtc = DateTime.UtcNow.AddMinutes(afterMinutes),
         };
         Configuration.ScheduledTasks.Add(task);
-        //记录到当前工作会话：便于工作模式结束时（可选开关）一并清理未触发的临时任务
         if (IsWorkModeActive)
             workSessionTaskIds.Add(task.Id);
         SaveConfig();
@@ -1625,7 +2954,7 @@ public class SystemEventBoostService(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("删除一条定时任务（按名称删除同名任务）。")]
+    [Description("删除一条定时任务（按名称删除）。")]
     public void RemoveScheduledTask([Description("要删除的任务名称")] string name)
     {
         name = name.Trim();
@@ -1654,7 +2983,7 @@ public class SystemEventBoostService(
 
     #endregion
 
-    #region AI函数：官方基础机制
+    #region AI函数：官方基础机制（与官方TimedTask冲突时自动让出）
 
     [XmlFunction(FunctionMode.OneShot)]
     [Description("设置定点报时并重置报点节奏")]
@@ -1673,7 +3002,6 @@ public class SystemEventBoostService(
     {
         if (second > 60)
             throw new Exception($"不支持等待超过60秒，长时间等待请使用<{nameof(Awake)}>模拟");
-
         await Task.Delay(second * 1000, cancellationToken);
         interactor.Poke("AWait已完成");
     }
@@ -1683,94 +3011,94 @@ public class SystemEventBoostService(
     #region AI函数：工作模式
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("进入工作模式：当主人下达具体工作任务（写代码/改文件/跑脚本/查资料等）时使用。工作模式下会先列计划再逐步执行，像专业 Agent 一样完成任务。")]
-    public void EnterWorkMode([Description("工作任务描述，如「帮我写一个Python脚本统计文件夹里的文件数量」")] string task)
+    [Description("进入工作模式：当主人下达具体工作任务（写代码/改文件/跑脚本/查资料等）时使用。先列计划再逐步执行。")]
+    public void EnterWorkMode([Description("工作任务描述")] string task)
     {
         if (Configuration.WorkModeEnabled == false || Configuration.MasterWorkMode == false)
         {
-            interactor.Poke("(工作模式已被配置禁用，无法进入)");
+            interactor.Poke("(工作模式未启用，将按普通方式协助你)");
             return;
         }
-        if (IsWorkModeActive)
+        if (IsSleeping)
         {
-            interactor.Poke("(已处于工作模式中，如需重新规划请先调用 <AbortWorkMode/> 中止后再进入)");
+            interactor.Poke("(当前处于睡眠模式，无法进入工作模式，需先调用 WakeUp 唤醒)");
             return;
         }
-        if (string.IsNullOrWhiteSpace(task))
+        if (workPhase != WorkPhase.None)
         {
-            interactor.Poke("(请先说明你要处理的任务内容)");
+            interactor.Poke($"(当前已在工作模式：{workTask}，步骤 {CurrentWorkStep}/{TotalWorkSteps}。可调用 AbortWorkMode 放弃当前任务再重新开始)");
             return;
         }
-        EnterWorkModeInternal(task);
+
+        workTask = task;
+        workPhase = WorkPhase.Planning;
+        workSteps.Clear();
+        workCurrentIndex = -1;
+        workPlanBuffer.Clear();
+        workPhaseStartTime = DateTime.Now;
+        nextActivityTime = DateTime.Now.AddSeconds(5);
+
+        interactor.Poke($"""
+            [已进入工作模式] 任务：{task}
+
+            请先分析任务，并用 <plan> 标签输出编号执行计划（最多 {Configuration.WorkMaxSteps} 步），格式如下：
+            <plan>
+            1. 第一步做什么
+            2. 第二步做什么
+            ...
+            </plan>
+            输出计划后系统会自动逐步引导你执行。可用工具：{Configuration.WorkInjectedTools}
+            """);
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("标记当前工作步骤已完成，系统自动推进到下一步。工作模式下每完成一步必须调用。")]
-    public void WorkStepDone()
-    {
-        if (workPhase != WorkPhase.Executing)
-        {
-            interactor.Poke("(当前不在工作模式执行阶段，无需标记步骤完成)");
-            return;
-        }
-        CompleteCurrentStep();
-    }
+    [Description("工作模式专用：标记当前步骤已完成，推进到下一步。")]
+    public void WorkStepDone() => CompleteCurrentStep();
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("跳过当前无法完成的工作步骤，系统自动推进到下一步。")]
-    public void SkipWorkStep()
-    {
-        if (workPhase != WorkPhase.Executing)
-        {
-            interactor.Poke("(当前不在工作模式执行阶段，无需跳过)");
-            return;
-        }
-        SkipCurrentStep();
-    }
+    [Description("工作模式专用：跳过当前无法完成的步骤，继续下一步。")]
+    public void SkipWorkStep() => SkipCurrentStep();
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("查看当前工作模式的计划与步骤进度。")]
+    [Description("查看当前工作模式的计划和各步骤完成进度。")]
     public void ListWorkPlan()
     {
         if (workPhase == WorkPhase.None)
         {
-            interactor.Poke("(当前未在工作模式中)");
+            interactor.Poke("(当前不在工作模式中)");
             return;
         }
-        StringBuilder sb = new();
-        sb.AppendLine($"工作模式 - 任务：{workTask} 阶段：{workPhase}");
-        foreach (WorkStep step in workSteps)
+        StringBuilder sb = new($"[工作模式 · {workPhase}] 任务：{workTask}\n");
+        foreach (var s in workSteps)
         {
-            string mark = step.Status switch
+            string icon = s.Status switch
             {
-                WorkStepStatus.Completed => "✔",
-                WorkStepStatus.Executing => "▶",
-                WorkStepStatus.Skipped => "⏭",
-                WorkStepStatus.Failed => "✘",
-                _ => "○",
+                WorkStepStatus.Completed => "[完成]",
+                WorkStepStatus.Executing => "[执行中]",
+                WorkStepStatus.Skipped => "[跳过]",
+                WorkStepStatus.Failed => "[失败]",
+                _ => "[待办]",
             };
-            sb.AppendLine($"{mark} 步骤{step.Index}: {step.Description}");
+            sb.AppendLine($"{icon} {s.Index}. {s.Description}");
         }
         interactor.Poke(sb.ToString());
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("暂停工作模式：暂停步骤推进，等待恢复。")]
+    [Description("暂停当前工作模式，保留进度。")]
     public void PauseWorkMode()
     {
-        if (workPhase == WorkPhase.Executing)
+        if (workPhase is WorkPhase.Planning or WorkPhase.Executing)
         {
             workPhase = WorkPhase.Paused;
-            interactor.Poke("(工作模式已暂停，可随时用 <ResumeWorkMode/> 恢复)");
+            interactor.Poke("(工作模式已暂停，进度已保留。随时调用 ResumeWorkMode 恢复)");
         }
         else
-        {
-            interactor.Poke("(工作模式当前无法暂停)");
-        }
+            interactor.Poke("(当前没有正在执行的工作任务)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("恢复已暂停的工作模式，继续推进步骤。")]
+    [Description("恢复已暂停的工作模式，继续当前步骤。")]
     public void ResumeWorkMode()
     {
         if (workPhase == WorkPhase.Paused)
@@ -1780,9 +3108,7 @@ public class SystemEventBoostService(
             interactor.Poke("(工作模式已恢复，继续当前步骤)");
         }
         else
-        {
             interactor.Poke("(工作模式未被暂停)");
-        }
     }
 
     [XmlFunction(FunctionMode.OneShot)]
@@ -1795,12 +3121,12 @@ public class SystemEventBoostService(
             return;
         }
         FinishWorkMode(autoReport: false);
-        interactor.Poke("(工作模式已中止，剩余步骤放弃。如需继续可重新发起任务)");
+        interactor.Poke("(工作模式已中止，剩余步骤放弃)");
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("手动跳转到指定工作步骤（从 1 开始）。用于纠正计划执行顺序。")]
-    public void SetWorkStep([Description("要跳转到的步骤序号（1=第一步）")] int stepIndex)
+    [Description("手动跳转到指定工作步骤（从 1 开始）。")]
+    public void SetWorkStep([Description("要跳转到的步骤序号")] int stepIndex)
     {
         if (workPhase != WorkPhase.Executing)
         {
@@ -1812,7 +3138,6 @@ public class SystemEventBoostService(
             interactor.Poke($"(步骤序号无效，当前共 {workSteps.Count} 步)");
             return;
         }
-        //先把正在执行的旧步骤标记为跳过，避免状态残留
         if (workCurrentIndex >= 0 && workCurrentIndex < workSteps.Count && workSteps[workCurrentIndex].Status == WorkStepStatus.Executing)
             workSteps[workCurrentIndex].Status = WorkStepStatus.Skipped;
 
@@ -1825,7 +3150,7 @@ public class SystemEventBoostService(
 
     #endregion
 
-    #region 内部工具
+    #region 内部工具与指纹
 
     void WakeUp(bool silent)
     {
@@ -1838,15 +3163,16 @@ public class SystemEventBoostService(
             interactor.Poke(Configuration.SleepWakePrompt?.Trim() ?? "(已睡醒，恢复正常自主活动)");
     }
 
-    /// <summary>
-    /// 判断某个 XmlFunction 是否因模式总开关而允许暴露给 AI。
-    /// 函数名与模式的映射表：关闭的模式，其全部函数都不会注册。
-    /// </summary>
     bool IsModeFunctionAllowed(string functionName)
     {
         string name = functionName.ToLowerInvariant();
         return name switch
         {
+            "enterstudymode" or "startstudybreak" or "startstudysession"
+                or "exitstudymode" or "resetstudyfocus" => Configuration.MasterStudyMode,
+            "createtrackbtask" or "switchtrackbtask" or "listtrackbtasks" or "removetrackbtask"
+                or "starttrackb" or "completetrackb" or "snoozetrackb" or "updatetrackb" => Configuration.MasterTrackBMode,
+            "startbombard" or "stopbombard" or "listbombardtasks" or "clearallbombard" => Configuration.MasterBombardMode,
             "entergamemode" or "exitgamemode" => Configuration.MasterGameMode,
             "gosleep" or "wakeup" => Configuration.MasterSleepMode,
             "enabledonotdisturb" or "disabledonotdisturb" => Configuration.MasterDndMode,
@@ -1857,13 +3183,12 @@ public class SystemEventBoostService(
             "createreportmode" or "switchreportmode" or "listreportmodes" or "removereportmode"
                 or "setreportmodeactivity" => Configuration.MasterReportMode,
             "createscheduledtask" or "createonetimetask" or "removescheduledtask" or "listscheduledtasks" => Configuration.MasterScheduledTask,
-            "setactiveinterval" => Configuration.MasterInterval,
+            "setactiveinterval" or "setglobaltiming" => Configuration.MasterInterval,
             "awake" or "await" => Configuration.MasterAwake,
             _ => true,
         };
     }
 
-    /// <summary>勿扰模式报点文本：默认约束 + 自定义「可做的事」</summary>
     string GetDndText()
     {
         string text = Configuration.DndPokeText;
@@ -1872,7 +3197,6 @@ public class SystemEventBoostService(
         return text;
     }
 
-    /// <summary>解析星期字符串（1=周一...7=周日）为位图；空=每天(0)</summary>
     static int ParseDayBits(string? daysOfWeek)
     {
         if (string.IsNullOrWhiteSpace(daysOfWeek))
@@ -1881,7 +3205,7 @@ public class SystemEventBoostService(
         foreach (string part in daysOfWeek.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (int.TryParse(part, out int day) && day >= 1 && day <= 7)
-                bits |= 1 << (day % 7); //7=周日→bit0, 1-6→bit1-6，与DayOfWeek一致
+                bits |= 1 << (day % 7);
         }
         return bits;
     }
@@ -1893,25 +3217,19 @@ public class SystemEventBoostService(
         return string.Join("、", days);
     }
 
-    /// <summary>
-    /// 配置热应用后按新配置重新对齐调度状态:
-    /// 重置连续触发计数并按当前模式用新配置计算下次活跃时刻,
-    /// 让挂件倒计时立即与新间隔同步(而非等旧报点时刻到达)。
-    /// </summary>
     void ResetScheduling()
     {
-        //记录本次排期所依据的配置（TickActivity 每 tick 比对，发现配置被就地改动就重排）
         scheduleFingerprint = BuildScheduleFingerprint();
         continuousTimerCount = 0;
         if (IsSleeping)
         {
-            nextActivityTime = DateTime.Now.AddSeconds(10); //睡眠期间由 TickActivity 持续轮询刷新
+            nextActivityTime = DateTime.Now.AddSeconds(10);
             lastScheduleTime = DateTime.Now;
             return;
         }
         if (sleepWakePending)
         {
-            nextActivityTime = DateTime.Now; //睡醒提示待发：立刻排一轮，别被新配置的间隔推迟
+            nextActivityTime = DateTime.Now;
             lastScheduleTime = DateTime.Now;
             return;
         }
@@ -1924,18 +3242,34 @@ public class SystemEventBoostService(
         (TimeSpan interval, _) = ComposeActivity();
         nextActivityTime = DateTime.Now.Add(interval);
         lastScheduleTime = DateTime.Now;
-        Console.WriteLine($"[主动事件增强] 配置变更，调度已按新配置对齐：[{CharacterName}] 下次活跃 {interval.TotalSeconds:0} 秒后");
     }
 
-    /// <summary>判断两次配置对象是否在"影响调度/挂件时间"的字段上有差异(避免无关配置改动触发重新调度)</summary>
     static bool SchedulingConfigChanged(SystemEventBoostServiceConfig a, SystemEventBoostServiceConfig b)
     {
-        return a.UpdateInterval != b.UpdateInterval
+        return a.UpdateTimingMode != b.UpdateTimingMode
+            || a.UpdateInterval != b.UpdateInterval
             || a.UpdateRandomOffset != b.UpdateRandomOffset
             || a.UpdateIntervalMultiplier != b.UpdateIntervalMultiplier
             || a.UpdateMaxRetryCount != b.UpdateMaxRetryCount
+            || a.UpdateStepSeconds != b.UpdateStepSeconds
+            || a.UpdateMaxIntervalSeconds != b.UpdateMaxIntervalSeconds
+            || !string.Equals(a.UpdateSequenceSeconds, b.UpdateSequenceSeconds, StringComparison.Ordinal)
+            || a.UpdateSequenceLoop != b.UpdateSequenceLoop
+            || !string.Equals(a.UpdateClockTimes, b.UpdateClockTimes, StringComparison.Ordinal)
+            || !string.Equals(a.UpdateActiveTimeWindow, b.UpdateActiveTimeWindow, StringComparison.Ordinal)
+            || a.UpdateActiveDayBits != b.UpdateActiveDayBits
             || !string.Equals(a.ActiveReportModeName, b.ActiveReportModeName, StringComparison.Ordinal)
             || ReportModesChanged(a.CustomReportModes, b.CustomReportModes)
+            || a.MasterStudyMode != b.MasterStudyMode || a.StudyModeEnabled != b.StudyModeEnabled
+            || a.StudyBaseIntervalSeconds != b.StudyBaseIntervalSeconds
+            || a.StudyStepSeconds != b.StudyStepSeconds
+            || a.StudyMaxIntervalSeconds != b.StudyMaxIntervalSeconds
+            || a.MasterTrackBMode != b.MasterTrackBMode || a.TrackBEnabled != b.TrackBEnabled
+            || !string.Equals(a.ActiveTrackBTaskName, b.ActiveTrackBTaskName, StringComparison.Ordinal)
+            || !string.Equals(a.TrackBBoundReportModeName, b.TrackBBoundReportModeName, StringComparison.Ordinal)
+            || a.TrackBTimingMode != b.TrackBTimingMode
+            || a.TrackBIntervalSeconds != b.TrackBIntervalSeconds
+            || !string.Equals(a.TrackBTriggerMode, b.TrackBTriggerMode, StringComparison.Ordinal)
             || a.MasterGameMode != b.MasterGameMode || a.GameModeEnabled != b.GameModeEnabled
             || a.GamePokeIntervalSeconds != b.GamePokeIntervalSeconds
             || a.MasterCuteMode != b.MasterCuteMode || a.CuteModeEnabled != b.CuteModeEnabled
@@ -1949,26 +3283,25 @@ public class SystemEventBoostService(
             || HolidaysChanged(a.PeakHolidays, b.PeakHolidays);
     }
 
-    /// <summary>
-    /// 当前「调度相关配置」的指纹（字符串）。凡是会改变下次活跃时刻或报点节奏的配置都纳入，
-    /// 用于检测框架「就地更新配置字段」（不重新赋值 Configuration 属性、setter 不被调用）导致的排期脱节。
-    /// </summary>
     string BuildScheduleFingerprint()
     {
-        (int interval, int offset, int multiplier, int maxRetry) = GetActivityParams();
+        TimingSpec spec = GetActiveTimingSpec();
         CustomReportMode? mode = GetActiveReportMode();
         StringBuilder sb = new();
-        sb.Append(interval).Append(',').Append(offset).Append(',').Append(multiplier).Append(',').Append(maxRetry).Append(';')
+        sb.Append(TimingEngine.FormatSummary(spec)).Append(';').Append(spec.ActiveDayBits).Append(';')
           .Append(GetActiveReportPrompt()).Append(';')
-          .Append(mode?.Name).Append(',').Append(mode?.IndependentActivity).Append(';')
+          .Append(mode?.Name).Append(',').Append(mode?.IndependentActivity).Append(',').Append(mode?.ResetOnInteraction).Append(';')
+          .Append(Configuration.MasterStudyMode).Append(',').Append(Configuration.StudyModeEnabled).Append(',')
+          .Append(Configuration.StudyBaseIntervalSeconds).Append(',').Append(Configuration.StudyStepSeconds).Append(',')
+          .Append(Configuration.StudyMaxIntervalSeconds).Append(',')
+          .Append(Configuration.MasterTrackBMode).Append(',').Append(Configuration.TrackBEnabled).Append(',')
+          .Append(Configuration.ActiveTrackBTaskName).Append(',').Append(Configuration.TrackBBoundReportModeName).Append(',')
+          .Append(Configuration.TrackBTimingMode).Append(',').Append(Configuration.TrackBIntervalSeconds).Append(',')
           .Append(Configuration.MasterGameMode).Append(',').Append(Configuration.GameModeEnabled).Append(',')
           .Append(Configuration.GamePokeIntervalSeconds).Append(',')
-          .Append(Configuration.GamePrompt).Append(';')
           .Append(Configuration.MasterCuteMode).Append(',').Append(Configuration.CuteModeEnabled).Append(',')
-          .Append(Configuration.CuteMinIntervalSeconds).Append(',').Append(Configuration.CuteIdleThrottleSeconds).Append(',')
-          .Append(Configuration.CutePrompt).Append(';')
+          .Append(Configuration.CuteMinIntervalSeconds).Append(',')
           .Append(Configuration.MasterDndMode).Append(',').Append(Configuration.DndModeEnabled).Append(',')
-          .Append(Configuration.DndPokeText).Append(',').Append(Configuration.DndAllowedActions).Append(';')
           .Append(Configuration.MasterPeakMode).Append(',').Append(Configuration.PeakModeEnabled).Append(',')
           .Append(Configuration.PeakSuppressGameMode).Append(',').Append(Configuration.PeakDayBits).Append(',')
           .Append(Configuration.PeakHolidayExempt).Append(';');
@@ -1980,109 +3313,83 @@ public class SystemEventBoostService(
         return sb.ToString();
     }
 
-    /// <summary>自定义报点模式列表是否变化（含各自独立活跃机制的开关与参数）</summary>
     static bool ReportModesChanged(List<CustomReportMode>? a, List<CustomReportMode>? b)
     {
-        if (a == null || b == null)
-            return a != b;
-        if (a.Count != b.Count)
-            return true;
+        if (a == null || b == null) return a != b;
+        if (a.Count != b.Count) return true;
         for (int i = 0; i < a.Count; i++)
         {
-            CustomReportMode x = a[i];
-            CustomReportMode y = b[i];
+            CustomReportMode x = a[i], y = b[i];
             if (x.Name != y.Name || x.Enabled != y.Enabled
                 || x.IndependentActivity != y.IndependentActivity
+                || x.TimingMode != y.TimingMode
                 || x.IntervalSeconds != y.IntervalSeconds
                 || x.RandomOffsetSeconds != y.RandomOffsetSeconds
                 || x.IntervalMultiplier != y.IntervalMultiplier
-                || x.MaxRetryCount != y.MaxRetryCount)
+                || x.MaxRetryCount != y.MaxRetryCount
+                || x.StepSeconds != y.StepSeconds
+                || x.MaxIntervalSeconds != y.MaxIntervalSeconds
+                || x.SequenceSeconds != y.SequenceSeconds
+                || x.SequenceLoop != y.SequenceLoop
+                || x.ClockTimes != y.ClockTimes
+                || x.ActiveTimeWindow != y.ActiveTimeWindow
+                || x.ActiveDayBits != y.ActiveDayBits
+                || x.ResetOnInteraction != y.ResetOnInteraction)
                 return true;
         }
         return false;
     }
 
-    /// <summary>节假日表是否变化（影响峰谷豁免判断）</summary>
     static bool HolidaysChanged(List<HolidayRange>? a, List<HolidayRange>? b)
     {
-        if (a == null || b == null)
-            return a != b;
-        if (a.Count != b.Count)
-            return true;
+        if (a == null || b == null) return a != b;
+        if (a.Count != b.Count) return true;
         for (int i = 0; i < a.Count; i++)
-        {
-            if (a[i].Start != b[i].Start || a[i].End != b[i].End)
-                return true;
-        }
+            if (a[i].Start != b[i].Start || a[i].End != b[i].End) return true;
         return false;
     }
 
     static bool PeakHoursChanged(List<TimeRange>? a, List<TimeRange>? b)
     {
-        if (a == null || b == null)
-            return a != b;
-        if (a.Count != b.Count)
-            return true;
+        if (a == null || b == null) return a != b;
+        if (a.Count != b.Count) return true;
         for (int i = 0; i < a.Count; i++)
-        {
-            if (a[i].StartHour != b[i].StartHour || a[i].EndHour != b[i].EndHour)
-                return true;
-        }
+            if (a[i].StartHour != b[i].StartHour || a[i].EndHour != b[i].EndHour) return true;
         return false;
     }
 
-    /// <summary>
-    /// 节假日在线校准（可选，默认关闭）：
-    /// 开启后每个自然年首次启动联网拉取一次当年节假日；请求失败静默忽略，继续使用本地内置表 + 手工表。
-    /// </summary>
     void TryAutoFetchHolidays()
     {
-        if (Configuration.PeakHolidayAutoFetch == false)
-            return;
+        if (Configuration.PeakHolidayAutoFetch == false) return;
         int year = DateTime.UtcNow.AddHours(8).Year;
-        if (Configuration.PeakHolidayFetchedYear >= year)
-            return;
+        if (Configuration.PeakHolidayFetchedYear >= year) return;
         _ = Task.Run(() => FetchHolidaysAsync(year));
     }
 
-    /// <summary>
-    /// 联网获取指定年份的中国法定节假日并合并进节假日表（UI 的「在线校准」按钮也会调用）。
-    /// 合并策略：替换原本由内置表/在线来源写入的条目，保留用户手工添加的条目。返回是否成功。
-    /// </summary>
     public async Task<bool> FetchHolidaysAsync(int year)
     {
         try
         {
             using HttpClient client = new() { Timeout = TimeSpan.FromSeconds(6) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("Alife-SystemEventBoost/5.0.0");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("Alife-SystemEventBoost/5.1.0");
             string json = await client.GetStringAsync($"https://timor.tech/api/holiday/year/{year}");
             Dictionary<string, HolidayRange> fetched = ParseHolidayJson(json);
-            if (fetched.Count == 0)
-            {
-                Console.WriteLine($"[主动事件增强] 节假日在线校准：{year} 年未获取到数据（可能官方安排尚未发布）");
-                return false;
-            }
-
+            if (fetched.Count == 0) return false;
             List<HolidayRange> merged = (Configuration.PeakHolidays ?? []).Where(h => h.Builtin == false).ToList();
             merged.AddRange(fetched.Values);
             merged.Sort((x, y) => x.Start.CompareTo(y.Start));
             Configuration.PeakHolidays = merged;
             Configuration.PeakHolidayFetchedYear = year;
             SaveConfig();
-            Console.WriteLine($"[主动事件增强] 节假日在线校准完成：{year} 年共 {fetched.Count} 段节假日");
             return true;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "节假日在线校准失败（已忽略，继续使用本地节假日表）");
+            logger.LogWarning(ex, "节假日在线校准失败");
             return false;
         }
     }
 
-    /// <summary>
-    /// 解析 timor.tech 节假日接口返回的 JSON，合并为「区间」列表。
-    /// 只取 holiday=true 的放假日，调休补班日按需求直接忽略（无视调休）。
-    /// </summary>
     static Dictionary<string, HolidayRange> ParseHolidayJson(string json)
     {
         Dictionary<string, HolidayRange> result = [];
@@ -2095,23 +3402,18 @@ public class SystemEventBoostService(
         foreach (JsonProperty prop in holiday.EnumerateObject())
         {
             JsonElement item = prop.Value;
-            if (item.ValueKind != JsonValueKind.Object)
-                continue;
-            if (item.TryGetProperty("holiday", out JsonElement holidayFlag) == false || holidayFlag.ValueKind != JsonValueKind.True)
-                continue;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (item.TryGetProperty("holiday", out JsonElement holidayFlag) == false || holidayFlag.ValueKind != JsonValueKind.True) continue;
             string name = item.TryGetProperty("name", out JsonElement nameElement) ? nameElement.GetString() ?? "节假日" : "节假日";
             string? dateText = item.TryGetProperty("date", out JsonElement dateElement) ? dateElement.GetString() : prop.Name;
-            if (dateText == null || DateTime.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime date) == false)
-                continue;
+            if (dateText == null || DateTime.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime date) == false) continue;
             days.Add((name, date.Date));
         }
 
-        //连续（且同名）的放假日合并为一条区间，便于 UI 展示与编辑
         foreach (IGrouping<string, (string Name, DateTime Date)> group in days.GroupBy(d => d.Name))
         {
             List<DateTime> sorted = group.Select(d => d.Date).OrderBy(d => d).ToList();
-            DateTime start = sorted[0];
-            DateTime prev = sorted[0];
+            DateTime start = sorted[0], prev = sorted[0];
             for (int i = 1; i < sorted.Count; i++)
             {
                 DateTime cur = sorted[i];
@@ -2131,10 +3433,7 @@ public class SystemEventBoostService(
     {
         try
         {
-            configurationSystem.SetConfiguration(
-                typeof(SystemEventBoostService),
-                Configuration,
-                Character?.StorageKey ?? "");
+            configurationSystem.SetConfiguration(typeof(SystemEventBoostService), Configuration, Character?.StorageKey ?? "");
         }
         catch (Exception ex)
         {

@@ -12,17 +12,8 @@ using Microsoft.JSInterop;
 namespace Alife.Plugin.SystemEventBoost;
 
 /// <summary>
-/// 对话窗口倒计时挂件（框架 5.x 的 globalUI 全局渲染项，<see cref="ModuleAttribute.GlobalUI"/>）。
-///
-/// 与旧实现相比彻底换掉了「ElectronNET 注入 JS + 本地 HTTP 服务 + 端口/令牌/心跳」那套：
-/// - 数据直接来自 <see cref="CountdownOverlayManager"/> 里注册的模块实例，没有序列化/网络往返；
-/// - 渲染由 Blazor 负责，没有 Shadow DOM 手工重建、没有 fetch 失败自愈、没有 IPC 应答竞争；
-/// - JS 仅在「拖拽时量一次胶囊矩形/视口」和「探测其它插件挂件做避让」时使用，全部 try/catch 兜底，
-///   JS 不可用时挂件照常显示，只是不做边界钳制与避让。
-///
-/// 每个角色一枚胶囊（颜色随调度状态），悬停展开详情卡（下次活跃时刻/间隔进度/睡眠剩余/工作进度/定点报时），
-/// 卡内可「催一下」立即触发活跃；胶囊可按住拖到任意位置（位置随角色配置持久化，重启 Alife 保留），
-/// 双击归位；点击胶囊在「剩余倒计时 / 时刻」之间切换。
+/// 对话窗口倒计时挂件（框架 5.x 的 globalUI 全局渲染项）。
+/// 保留官方 5.0 自由拖拽坐标持久化、双击归位、防重叠避让，并整合 Study 状态色、Track B（自建/多开）徽章与 Bombard 绯红「催」字呼吸徽章。
 /// </summary>
 public class CountdownOverlayWidget : ComponentBase, IDisposable
 {
@@ -31,30 +22,36 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     // ---- 渲染状态 ----
     List<OverlayCharSnapshot> _snaps = [];
-    string? _openName;              // 详情卡当前展开的角色
-    string? _pokeResult;            // 「催一下」的临时反馈文案
+    string? _openName;
+    string? _pokeResult;
     string? _pokeResultName;
+    string? _tbResult;
+    string? _tbResultName;
+    string? _bbResult;
+    string? _bbResultName;
     Timer? _timer;
     Timer? _pokeClearTimer;
+    Timer? _tbClearTimer;
+    Timer? _bbClearTimer;
 
     // ---- 拖拽状态 ----
     string? _dragName;
-    bool _dragMoved;                        // 是否已越过拖拽阈值（此时才脱离编组跟着鼠标走）
-    bool _dragPose;                         // 是否已拿到胶囊起始矩形（编组内胶囊的坐标只有浏览器知道）
-    double _dragStartX, _dragStartY;        // 按下时的鼠标位置
-    double _dragLastX, _dragLastY;          // 最近一次鼠标位置
-    double? _dragSrcX, _dragSrcY;           // 自由胶囊在配置里的起始位置（无需问浏览器）
-    double _dragX, _dragY;                  // 胶囊左上角（视口坐标）
-    double _dragOffX, _dragOffY;            // 抓取点相对胶囊左上角的偏移
+    bool _dragMoved;
+    bool _dragPose;
+    double _dragStartX, _dragStartY;
+    double _dragLastX, _dragLastY;
+    double? _dragSrcX, _dragSrcY;
+    double _dragX, _dragY;
+    double _dragOffX, _dragOffY;
     double _dragW, _dragH;
     readonly Dictionary<string, ElementReference> _pillRefs = new();
 
-    // ---- JS 辅助（视口 / 胶囊矩形 / 锚点与避让探测）----
+    // ---- JS 辅助 ----
     bool _jsReady;
-    DateTime _jsLastTry = DateTime.MinValue;   // 失败后 30 秒再试一次（页面导航/脚本被清后能自愈）
+    DateTime _jsLastTry = DateTime.MinValue;
     double _viewW, _viewH;
-    double _anchorRight, _anchorTop, _anchorH; // 『展开思考』开关的位置（0=未探测到，退回窗口右上角）
-    double _avoidRight = double.NaN;           // 其它插件注入挂件（TokenStats）的右边缘
+    double _anchorRight, _anchorTop, _anchorH;
+    double _avoidRight = double.NaN;
     double _avoidTop = double.NaN;
     DateTime _lastProbeTime = DateTime.MinValue;
     int _tickIntervalMs = 250;
@@ -62,14 +59,12 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
     // ---- 详情卡关合 ----
     Timer? _closeTimer;
 
-    const double GroupMargin = 16;   // 编组距窗口右上角边距（探不到锚点时用）
-    const double GroupGap = 5;       // 胶囊间距
-    const double PillH = 30;         // 胶囊基准高度
-    const double AnchorGap = 8;      // 编组距障碍物（『展开思考』/其它插件挂件）右侧的间隙
-    const double PillNeedWidth = 130;// 估算的胶囊宽度（判断右侧放不放得下）
+    const double GroupMargin = 16;
+    const double GroupGap = 5;
+    const double PillH = 30;
+    const double AnchorGap = 8;
+    const double PillNeedWidth = 140;
 
-    /// <summary>拖拽中的胶囊（已越过阈值且拿到起始矩形）才脱离编组绝对定位；
-    /// 未拿到矩形前保持原样，避免"按下瞬间闪到别处"</summary>
     bool Dragging => _dragName != null && _dragMoved && _dragPose;
 
     protected override void OnInitialized()
@@ -79,19 +74,17 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     public void Dispose()
     {
-        _timer?.Dispose();
-        _timer = null;
-        _pokeClearTimer?.Dispose();
-        _pokeClearTimer = null;
-        _closeTimer?.Dispose();
-        _closeTimer = null;
+        _timer?.Dispose(); _timer = null;
+        _pokeClearTimer?.Dispose(); _pokeClearTimer = null;
+        _tbClearTimer?.Dispose(); _tbClearTimer = null;
+        _bbClearTimer?.Dispose(); _bbClearTimer = null;
+        _closeTimer?.Dispose(); _closeTimer = null;
     }
 
     async void OnTick()
     {
         try
         {
-            //每 2 秒探测一次锚点/避让/视口（窗口缩放、切换到别的页面、其它挂件出现都靠这个跟上）
             if (DateTime.Now - _lastProbeTime > TimeSpan.FromSeconds(2))
             {
                 _lastProbeTime = DateTime.Now;
@@ -99,20 +92,14 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             }
             await InvokeAsync(StateHasChanged);
         }
-        catch
-        {
-            //组件已销毁 / 电路已断开：忽略
-        }
+        catch { }
     }
 
-    /// <summary>有胶囊时 250ms 刷新一次让倒计时平滑跳动，空闲时降到 1s（网络与渲染开销都随之降下来）</summary>
     void AdjustTickRate()
     {
-        if (_timer == null)
-            return;
+        if (_timer == null) return;
         int want = _snaps.Count > 0 ? 250 : 1000;
-        if (want == _tickIntervalMs)
-            return;
+        if (want == _tickIntervalMs) return;
         _tickIntervalMs = want;
         _timer.Change(want, want);
     }
@@ -121,14 +108,8 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     protected override void BuildRenderTree(RenderTreeBuilder b)
     {
-        try
-        {
-            _snaps = CountdownOverlayManager.Snapshot();
-        }
-        catch
-        {
-            _snaps = [];
-        }
+        try { _snaps = CountdownOverlayManager.Snapshot(); }
+        catch { _snaps = []; }
         AdjustTickRate();
 
         if (_openName != null && _snaps.Any(c => c.Name == _openName) == false)
@@ -142,17 +123,14 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         int s = 0;
 
         b.OpenElement(s++, "div");
-        b.AddAttribute(s++, "id", "seb-ov-root");   //固定 id：便于日志/DevTools 排查挂件是否挂在页面上
+        b.AddAttribute(s++, "id", "seb-ov-root");
         b.AddAttribute(s++, "style",
             "position:absolute;inset:0;pointer-events:none;overflow:hidden;" +
             "font-family:\"Segoe UI\",system-ui,\"Microsoft YaHei\",sans-serif;");
-        // 拖拽靠根节点的冒泡事件（子元素 pointer-events:auto 时事件照常冒泡到 pointer-events:none 的祖先）：
-        // 被拖拽的胶囊始终在光标下方，若把 mousemove 挂在捕获层上会被胶囊自己挡住。
         b.AddAttribute(s++, "onmousemove", EventCallback.Factory.Create<MouseEventArgs>(this, OnDragMove));
         b.AddAttribute(s++, "onmouseup", EventCallback.Factory.Create<MouseEventArgs>(this, OnDragUp));
         b.AddMarkupContent(s++, WidgetCss);
 
-        // 编组：优先锚定『展开思考』开关右侧（探不到才退回窗口右上角），并在其它插件挂件占位时整体让开
         List<OverlayCharSnapshot> grouped = _snaps.Where(c => IsFreePill(c) == false).ToList();
         if (grouped.Count > 0)
         {
@@ -163,21 +141,14 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             b.CloseElement();
         }
 
-        // 自由定位的胶囊（含正在拖拽的那个）：直接挂在根节点下，按视口坐标绝对定位
         foreach (OverlayCharSnapshot c in _snaps.Where(IsFreePill))
             RenderPill(b, ref s, c, multi, now, free: true);
 
         b.CloseElement();
     }
 
-    /// <summary>是否为「脱离编组、按视口坐标绝对定位」的胶囊（自带自由位置，或正在被拖拽）</summary>
     bool IsFreePill(OverlayCharSnapshot c) => c.FreeX != null || (Dragging && c.Name == _dragName);
 
-    /// <summary>
-    /// 编组定位。取「障碍物右边缘」（『展开思考』开关 + 其它插件注入的挂件）作为起点，
-    /// 从它右边 <see cref="AnchorGap"/> 像素处**向右排**——按左边缘定位，胶囊绝不会压住开关；
-    /// 右侧放不下时挪到开关下方（右对齐窗口）；探不到锚点（不在对话页）则退回窗口右上角。
-    /// </summary>
     string GroupStyle(OverlayCharSnapshot first)
     {
         double scale = ScalePercentOf(first) / 100.0;
@@ -185,7 +156,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
         double obstacle = _anchorRight;
         if (double.IsNaN(_avoidRight) == false && _avoidRight > obstacle)
-            obstacle = _avoidRight;   //其它插件的挂件更靠右时以它为准（本挂件让到它右边）
+            obstacle = _avoidRight;
 
         double need = PillNeedWidth * scale;
         if (obstacle > 0 && _viewW > 0 && obstacle + AnchorGap + need <= _viewW - 4)
@@ -194,24 +165,21 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
                 transform + "transform-origin:top left;";
 
         if (_anchorRight > 0)
-            //右侧放不下：挪到开关下方，右对齐窗口（不压开关）
             return "position:absolute;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;" +
                 $"gap:{GroupGap}px;right:{GroupMargin}px;top:{Math.Max(4, _anchorTop + _anchorH + 6):0.#}px;" +
                 transform + "transform-origin:top right;";
 
-        //探不到锚点：退回窗口右上角
         return "position:absolute;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;" +
             $"gap:{GroupGap}px;right:{GroupMargin}px;top:{GroupMargin}px;" +
             transform + "transform-origin:top right;";
     }
 
     double ScalePercentOf(OverlayCharSnapshot c) => Math.Clamp(c.ScalePercent, 60, 160);
-
     int OpacityPercentOf(OverlayCharSnapshot c) => Math.Clamp(c.OpacityPercent, 30, 100);
 
     void RenderPill(RenderTreeBuilder b, ref int s, OverlayCharSnapshot c, bool multi, long now, bool free)
     {
-        bool isDragTarget = _dragName == c.Name && Dragging;   // 已越过阈值且拿到起始矩形，才按拖拽位置渲染
+        bool isDragTarget = _dragName == c.Name && Dragging;
         bool isOpen = _openName == c.Name && isDragTarget == false;
         double scale = ScalePercentOf(c) / 100.0;
         string col = ColorOf(c.StateCode);
@@ -220,7 +188,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         bool stale = c.TickAgeSeconds > 30;
 
         bool absolute = free || isDragTarget;
-        // 拖拽中跟随鼠标（_dragX/_dragY），否则用配置里保存的自由位置
         double px = isDragTarget ? _dragX : FreeXOf(c);
         double py = isDragTarget ? _dragY : FreeYOf(c);
         string wrapStyle = (absolute
@@ -238,7 +205,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.OpenElement(s++, "div");
         b.AddAttribute(s++, "class", "sebOvPill" + (hot ? " hot" : "") + (isDragTarget && _dragMoved ? " drag" : ""));
         b.AddAttribute(s++, "style",
-            $"display:flex;align-items:center;gap:6px;height:{PillH:0}px;padding:0 11px 0 7px;box-sizing:border-box;" +
+            $"display:flex;align-items:center;gap:6px;height:{PillH:0}px;padding:0 10px 0 7px;box-sizing:border-box;" +
             "background:rgba(255,255,255,.94);border:1.5px solid " + col + ";border-radius:999px;" +
             $"box-shadow:0 2px 10px {col}44;cursor:grab;pointer-events:auto;user-select:none;" +
             (hot ? "animation:sebOvPulse 1s ease-in-out infinite;" : ""));
@@ -248,12 +215,9 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             + (c.FreeX != null ? " · 双击归位" : ""));
         b.AddAttribute(s++, "onmousedown", EventCallback.Factory.Create<MouseEventArgs>(this, e => _ = OnPillDownAsync(c, e)));
         b.AddAttribute(s++, "ondblclick", EventCallback.Factory.Create<MouseEventArgs>(this, () => OnPillDoubleClick(c)));
-        //注意：元素引用捕获必须放在所有属性之后——Blazor 规定属性帧只能紧跟 Element/Component 帧，
-        //若把 AddElementReferenceCapture 插在属性中间，后续 AddAttribute 会抛
-        //"Attributes may only be added immediately after frames of type Element or Component"。
         b.AddElementReferenceCapture(s++, r => _pillRefs[c.Name] = r);
 
-        if (c.ShowRing && c.StateCode is not ("sleep" or "work" or "peak"))
+        if (c.ShowRing && c.StateCode is not ("sleep" or "work" or "peak" or "stall"))
             b.AddMarkupContent(s++, RingSvg(c, now, col));
 
         if (multi && c.ShowCharName)
@@ -268,7 +232,93 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.AddAttribute(s++, "style", $"font-size:{(c.ClockMode ? 12 : 15)}px;font-weight:800;letter-spacing:.4px;font-variant-numeric:tabular-nums;line-height:1;color:{(hot ? "#ef4444" : col)};pointer-events:none;");
         b.AddContent(s++, NumTextOf(c, now));
         b.CloseElement();
-        b.CloseElement();
+
+        // ---- Track B（第二主轨）胶囊徽章 ----
+        bool tbAlerting = c.TrackBAlertUntilMs != null && c.TrackBAlertUntilMs.Value > now;
+        bool hasTbPill = c.TrackBNextMs != null || tbAlerting;
+        if (hasTbPill)
+        {
+            string bRem;
+            if (c.TrackBNextMs != null)
+            {
+                long bSec = Math.Max(0, c.TrackBNextMs.Value - now) / 1000;
+                bRem = bSec >= 3600 ? $"{bSec / 3600}h{bSec % 3600 / 60:00}m" : $"{bSec / 60:00}:{bSec % 60:00}";
+            }
+            else
+            {
+                bRem = "到点";
+            }
+
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "width:1px;height:11px;background:#e2e8f0;margin:0 1px;pointer-events:none;");
+            b.CloseElement();
+
+            bool isMultiOpen = !string.IsNullOrEmpty(c.TrackBSourceLabel) && c.TrackBSourceLabel.StartsWith("多开");
+            string bPrefix = tbAlerting ? "B!" : (isMultiOpen ? "多开" : "B");
+
+            b.OpenElement(s++, "span");
+            string tbPillStyle = tbAlerting
+                ? "display:inline-flex;align-items:center;gap:3px;background:#fffbeb;border:1.5px solid #f59e0b;padding:1px 5px;border-radius:6px;font-size:11px;font-weight:800;color:#b45309;font-variant-numeric:tabular-nums;pointer-events:none;line-height:1.2;animation:sebTbFlash .85s ease-in-out infinite;"
+                : "display:inline-flex;align-items:center;gap:3px;background:#f0fdfa;border:1px solid #99f6e4;padding:1px 5px;border-radius:6px;font-size:11px;font-weight:750;color:#0d9488;font-variant-numeric:tabular-nums;pointer-events:none;line-height:1.2;";
+            b.AddAttribute(s++, "style", tbPillStyle);
+            b.AddAttribute(s++, "title", $"第二主轨(Track B · {c.TrackBSourceLabel ?? "自建"} · {TrackBModeShort(c.TrackBMode)})：{c.TrackBTask ?? "自驱待办"}");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", $"font-size:9px;font-weight:900;color:{(tbAlerting ? "#d97706" : "#0f766e")};opacity:.95;");
+            b.AddContent(s++, bPrefix);
+            b.CloseElement();
+            b.AddContent(s++, bRem);
+            b.CloseElement();
+        }
+
+        // ---- 连环催办轰炸 绯红「催」字呼吸徽章 ----
+        if (c.BombardActiveCount > 0)
+        {
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "width:1px;height:11px;background:#fecdd3;margin:0 1px;pointer-events:none;");
+            b.CloseElement();
+
+            string roundLabel = c.BombardActiveCount > 1
+                ? $"×{c.BombardActiveCount}"
+                : (c.BombardMaxRounds > 0 ? $"{c.BombardCurrentRound}/{c.BombardMaxRounds}" : $"#{c.BombardCurrentRound}");
+
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style",
+                "display:inline-flex;align-items:center;gap:2px;background:#fff1f2;border:1.5px solid #e11d48;" +
+                "padding:1px 5px;border-radius:6px;font-size:10.5px;font-weight:850;color:#be123c;font-variant-numeric:tabular-nums;" +
+                "pointer-events:none;line-height:1.2;animation:sebBbPulse .9s ease-in-out infinite;");
+            b.AddAttribute(s++, "title", $"连环催办轰炸进行中：{c.BombardLeadTask}");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-size:10px;font-weight:900;color:#e11d48;");
+            b.AddContent(s++, "催");
+            b.CloseElement();
+            b.AddContent(s++, roundLabel);
+            b.CloseElement();
+        }
+
+        b.CloseElement(); // 胶囊本体
+
+        // ---- Track B 胶囊下方轻气泡浮条 ----
+        if (tbAlerting && !isOpen && !string.IsNullOrWhiteSpace(c.TrackBToastText))
+        {
+            bool flipToast = absolute && _viewH > 0 && py + 60 > _viewH - 120;
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style",
+                "position:absolute;right:0;width:232px;box-sizing:border-box;pointer-events:auto;z-index:4;" +
+                (flipToast ? "bottom:100%;margin-bottom:6px;" : "top:100%;margin-top:6px;") +
+                "background:#ffffff;border:1.5px solid #2dd4bf;border-radius:11px;padding:8px 10px;" +
+                "box-shadow:0 8px 24px rgba(13,148,136,.22);");
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "font-size:11.5px;font-weight:700;color:#115e59;line-height:1.35;margin-bottom:6px;word-break:break-word;");
+            b.AddContent(s++, c.TrackBToastText);
+            b.CloseElement();
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;gap:5px;justify-content:flex-end;");
+            RenderMiniBtn(b, ref s, "+5分", "#0f766e", "#f0fdfa", "#99f6e4", () => OnTrackBSnooze(c, 5));
+            RenderMiniBtn(b, ref s, "+10分", "#0f766e", "#f0fdfa", "#99f6e4", () => OnTrackBSnooze(c, 10));
+            RenderMiniBtn(b, ref s, "知道了", "#64748b", "#f8fafc", "#e2e8f0", () => OnTrackBClear(c));
+            b.CloseElement();
+            b.CloseElement();
+        }
 
         if (stale)
         {
@@ -280,8 +330,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         // ---- 详情卡 ----
         if (isOpen)
         {
-            //自由胶囊位置偏下时把卡片向上翻，避免跑出屏幕
-            bool flipUp = absolute && _viewH > 0 && py + 60 > _viewH - 220;
+            bool flipUp = absolute && _viewH > 0 && py + 60 > _viewH - 250;
             RenderCard(b, ref s, c, now, col, target, flipUp);
         }
         b.CloseElement();
@@ -289,14 +338,10 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     void RenderCard(RenderTreeBuilder b, ref int s, OverlayCharSnapshot c, long now, string col, long? target, bool flipUp)
     {
-        // 外层是"过渡桥"：用透明内边距把胶囊与卡片之间的空隙填满。
-        // 否则鼠标从胶囊移向卡片时会穿过那段空隙 → 触发胶囊 wrapper 的 mouseleave → 卡片被收起，根本点不到。
         b.OpenElement(s++, "div");
         b.AddAttribute(s++, "style",
-            "position:absolute;right:0;width:248px;box-sizing:border-box;pointer-events:auto;" +
-            (flipUp
-                ? "bottom:100%;padding-bottom:8px;"
-                : "top:100%;padding-top:8px;"));
+            "position:absolute;right:0;width:258px;box-sizing:border-box;pointer-events:auto;z-index:5;" +
+            (flipUp ? "bottom:100%;padding-bottom:8px;" : "top:100%;padding-top:8px;"));
 
         b.OpenElement(s++, "div");
         b.AddAttribute(s++, "style",
@@ -315,7 +360,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.AddContent(s++, c.Name);
         b.CloseElement();
         b.OpenElement(s++, "span");
-        b.AddAttribute(s++, "style", $"margin-left:auto;font-size:9.5px;font-weight:600;color:{col};background:{col}14;border:1px solid {col}44;border-radius:999px;padding:1px 8px;max-width:92px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+        b.AddAttribute(s++, "style", $"margin-left:auto;font-size:9.5px;font-weight:600;color:{col};background:{col}14;border:1px solid {col}44;border-radius:999px;padding:1px 8px;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
         b.AddContent(s++, c.StateText);
         b.CloseElement();
         b.CloseElement();
@@ -335,12 +380,11 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.CloseElement();
         b.CloseElement();
 
-        // 睡眠状态行
         if (c.StateCode == "sleep" && c.SleepAwaitingUser)
             RenderRow(b, ref s, "睡眠", "等主人消息唤醒");
 
-        // 间隔进度
-        if (c.StateCode is not ("sleep" or "work" or "peak") && c.IntervalEndMs > c.IntervalStartMs)
+        // ---- 间隔进度 ----
+        if (c.StateCode is not ("sleep" or "work" or "peak" or "stall") && c.IntervalEndMs > c.IntervalStartMs)
         {
             double p = Math.Clamp((now - c.IntervalStartMs) / (double)(c.IntervalEndMs - c.IntervalStartMs), 0, 1);
             b.OpenElement(s++, "div");
@@ -356,6 +400,129 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             b.CloseElement();
             b.OpenElement(s++, "span");
             b.AddContent(s++, $"{p * 100:0}%");
+            b.CloseElement();
+            b.CloseElement();
+        }
+
+        // ---- 第二主轨（Track B）卡内模块 ----
+        bool cardTbAlert = c.TrackBAlertUntilMs != null && c.TrackBAlertUntilMs.Value > now;
+        if (c.TrackBNextMs != null || cardTbAlert)
+        {
+            string bTime = "已触发";
+            if (c.TrackBNextMs != null)
+            {
+                long bSec = Math.Max(0, c.TrackBNextMs.Value - now) / 1000;
+                bTime = bSec >= 3600 ? $"{bSec / 3600}时{bSec % 3600 / 60:00}分" : $"{bSec / 60:00}:{bSec % 60:00}";
+            }
+            string countInfo = c.TrackBMaxTimes > 0
+                ? $"{c.TrackBTriggeredCount}/{c.TrackBMaxTimes}"
+                : (c.TrackBTriggeredCount > 0 ? $"第{c.TrackBTriggeredCount}次" : "");
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style",
+                "background:" + (cardTbAlert ? "#fffbeb" : "#f0fdfa") + ";" +
+                "border:1px solid " + (cardTbAlert ? "#fcd34d" : "#ccfbf1") + ";" +
+                "border-radius:9px;padding:6px 9px;font-size:11px;margin-bottom:7px;");
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;justify-content:space-between;align-items:center;gap:4px;");
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;align-items:center;gap:4px;overflow:hidden;");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", $"display:inline-block;width:6px;height:6px;border-radius:50%;background:{(cardTbAlert ? "#f59e0b" : "#0d9488")};flex-shrink:0;");
+            b.CloseElement();
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", $"font-weight:750;color:{(cardTbAlert ? "#b45309" : "#0f766e")};font-size:10.5px;flex-shrink:0;");
+            b.AddContent(s++, c.TrackBSourceLabel ?? "第二主轨");
+            b.CloseElement();
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-size:9px;font-weight:600;color:#0f766e;background:#ccfbf1;border-radius:4px;padding:0 4px;flex-shrink:0;");
+            b.AddContent(s++, TrackBModeShort(c.TrackBMode));
+            b.CloseElement();
+            if (!string.IsNullOrEmpty(countInfo))
+            {
+                b.OpenElement(s++, "span");
+                b.AddAttribute(s++, "style", "font-size:9px;font-weight:600;color:#64748b;background:#f1f5f9;border-radius:4px;padding:0 4px;flex-shrink:0;");
+                b.AddContent(s++, countInfo);
+                b.CloseElement();
+            }
+            b.CloseElement();
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", $"font-variant-numeric:tabular-nums;font-weight:800;color:{(cardTbAlert ? "#d97706" : "#0d9488")};font-size:11px;flex-shrink:0;");
+            b.AddContent(s++, bTime);
+            b.CloseElement();
+            b.CloseElement();
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "color:#334155;font-weight:600;font-size:10.5px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+            b.AddAttribute(s++, "title", c.TrackBTask ?? "自驱待办");
+            b.AddContent(s++, c.TrackBTask ?? "自驱待办");
+            b.CloseElement();
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;align-items:center;gap:4px;margin-top:5px;flex-wrap:wrap;");
+            if (_tbResultName == c.Name && !string.IsNullOrEmpty(_tbResult))
+            {
+                b.OpenElement(s++, "span");
+                b.AddAttribute(s++, "style", "font-size:10px;font-weight:700;color:#0e9f6e;");
+                b.AddContent(s++, _tbResult);
+                b.CloseElement();
+            }
+            else
+            {
+                RenderMiniBtn(b, ref s, "顺延5m", "#0f766e", "#ffffff", "#99f6e4", () => OnTrackBSnooze(c, 5));
+                RenderMiniBtn(b, ref s, "顺延10m", "#0f766e", "#ffffff", "#99f6e4", () => OnTrackBSnooze(c, 10));
+                if (cardTbAlert)
+                    RenderMiniBtn(b, ref s, "消除", "#b45309", "#ffffff", "#fcd34d", () => OnTrackBClear(c));
+                if (c.TrackBNextMs != null)
+                    RenderMiniBtn(b, ref s, "完结", "#be123c", "#fff1f2", "#fecdd3", () => OnTrackBComplete(c));
+            }
+            b.CloseElement();
+            b.CloseElement();
+        }
+
+        // ---- 连环催办轰炸 卡内模块 ----
+        if (c.BombardActiveCount > 0)
+        {
+            long bbSec = c.BombardNextMs != null ? Math.Max(0, c.BombardNextMs.Value - now) / 1000 : 0;
+            string roundText = c.BombardMaxRounds > 0
+                ? $"第{c.BombardCurrentRound}/{c.BombardMaxRounds}轮"
+                : $"第{c.BombardCurrentRound}轮";
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "background:#fff1f2;border:1px solid #fecdd3;border-radius:9px;padding:6px 9px;font-size:11px;margin-bottom:7px;");
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;justify-content:space-between;align-items:center;gap:4px;");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-weight:800;color:#be123c;font-size:10.5px;");
+            b.AddContent(s++, $"连环催办 ({c.BombardActiveCount}项) · {roundText}");
+            b.CloseElement();
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-variant-numeric:tabular-nums;font-weight:800;color:#e11d48;font-size:11px;");
+            b.AddContent(s++, $"{bbSec}s");
+            b.CloseElement();
+            b.CloseElement();
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "color:#881337;font-weight:600;font-size:10.5px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+            b.AddContent(s++, c.BombardLeadTask ?? "");
+            b.CloseElement();
+
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "display:flex;align-items:center;gap:4px;margin-top:5px;");
+            if (_bbResultName == c.Name && !string.IsNullOrEmpty(_bbResult))
+            {
+                b.OpenElement(s++, "span");
+                b.AddAttribute(s++, "style", "font-size:10px;font-weight:700;color:#0e9f6e;");
+                b.AddContent(s++, _bbResult);
+                b.CloseElement();
+            }
+            else
+            {
+                RenderMiniBtn(b, ref s, "停止本催办", "#be123c", "#ffffff", "#fda4af", () => OnBombardStop(c));
+                if (c.BombardActiveCount > 1)
+                    RenderMiniBtn(b, ref s, "全部停催", "#9f1239", "#ffe4e6", "#fda4af", () => OnBombardClearAll(c));
+            }
             b.CloseElement();
             b.CloseElement();
         }
@@ -398,8 +565,8 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.CloseElement();
         b.CloseElement();
 
-        b.CloseElement();   //卡片本体
-        b.CloseElement();   //过渡桥
+        b.CloseElement();
+        b.CloseElement();
     }
 
     void RenderRow(RenderTreeBuilder b, ref int s, string key, string value)
@@ -418,17 +585,20 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         b.CloseElement();
     }
 
+    void RenderMiniBtn(RenderTreeBuilder b, ref int s, string label, string fg, string bg, string bd, Action onClick)
+    {
+        b.OpenElement(s++, "button");
+        b.AddAttribute(s++, "style",
+            $"border:1px solid {bd};background:{bg};color:{fg};border-radius:6px;font-size:9.5px;font-weight:700;padding:1.5px 6px;cursor:pointer;line-height:1.3;");
+        b.AddAttribute(s++, "onclick", EventCallback.Factory.Create<MouseEventArgs>(this, onClick));
+        b.AddContent(s++, label);
+        b.CloseElement();
+    }
+
     #endregion
 
     #region 交互
 
-    /// <summary>
-    /// 按下胶囊：只做"预备"（记录鼠标起点），不移动任何东西。
-    /// 偏移量一律以「按下时的鼠标位置」为基准计算：
-    /// - 自由胶囊：配置里就有坐标，直接算偏移，无需问浏览器 → 立刻可用；
-    /// - 编组内胶囊：坐标只有浏览器知道，先量一次矩形再算偏移（量取期间胶囊保持原位不动，避免闪跳）。
-    /// 这样无论量取快慢，胶囊相对光标的位置都严格一致，不会出现"按一下就跳到别处"。
-    /// </summary>
     async Task OnPillDownAsync(OverlayCharSnapshot c, MouseEventArgs e)
     {
         if (e.Button != 0 || _dragName != null)
@@ -443,16 +613,12 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         _dragSrcY = c.FreeY;
         _dragW = 90;
         _dragH = PillH * ScalePercentOf(c) / 100.0;
-        _dragX = 0;
-        _dragY = 0;
-        _dragOffX = 0;
-        _dragOffY = 0;
-        CloseCard(0);   //按下即收起详情卡（拖动期间不显示）
+        _dragX = 0; _dragY = 0; _dragOffX = 0; _dragOffY = 0;
+        CloseCard(0);
         StateHasChanged();
 
         if (_dragSrcX != null && _dragSrcY != null)
         {
-            //自由胶囊：位置已知，直接得到偏移（拖拽即刻可用，且与当前视觉位置完全一致）
             _dragX = _dragSrcX.Value;
             _dragY = _dragSrcY.Value;
             _dragOffX = _dragStartX - _dragX;
@@ -462,7 +628,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             return;
         }
 
-        //编组内胶囊：量一次真实矩形与视口（失败则让胶囊落在光标中心下方，至少还能继续拖）
         double left = _dragStartX - _dragW / 2;
         double top = _dragStartY - _dragH / 2;
         await EnsureJsAsync();
@@ -473,17 +638,14 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
                 double[] rect = await Js.InvokeAsync<double[]>("__sebOvRect", el);
                 if (rect.Length == 4 && rect[2] > 1)
                 {
-                    left = rect[0];
-                    top = rect[1];
-                    _dragW = rect[2];
-                    _dragH = rect[3];
+                    left = rect[0]; top = rect[1]; _dragW = rect[2]; _dragH = rect[3];
                 }
             }
             catch { }
         }
         await RefreshChromeAsync();
         if (_dragName != c.Name)
-            return;   //量取期间已经松手
+            return;
 
         _dragX = left;
         _dragY = top;
@@ -491,7 +653,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         _dragOffY = _dragStartY - top;
         _dragPose = true;
         if (_dragMoved)
-            ApplyDragPosition();   //把量取期间攒下的位移补上
+            ApplyDragPosition();
     }
 
     void OnDragMove(MouseEventArgs e)
@@ -502,7 +664,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         _dragLastX = e.ClientX;
         _dragLastY = e.ClientY;
 
-        //拖到窗口外再松手时收不到 mouseup，用「当前没有任何按键按下」兜底收尾
         if (_dragMoved && e.Buttons == 0)
         {
             OnDragUp(e);
@@ -514,7 +675,7 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
             double dx = e.ClientX - _dragStartX;
             double dy = e.ClientY - _dragStartY;
             if (dx * dx + dy * dy < 16)
-                return;   // 未超过阈值：仍视作点击
+                return;
             _dragMoved = true;
             CloseCard(0);
         }
@@ -522,7 +683,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         ApplyDragPosition();
     }
 
-    /// <summary>按最近一次鼠标位置摆放胶囊（起始矩形未就绪时不动，避免闪跳）</summary>
     void ApplyDragPosition()
     {
         if (_dragPose == false)
@@ -595,17 +755,11 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     void ShowPokeResult(string name, string text)
     {
-        _pokeResultName = name;
-        _pokeResult = text;
+        _pokeResultName = name; _pokeResult = text;
         _pokeClearTimer?.Dispose();
         _pokeClearTimer = new Timer(_ =>
         {
-            try
-            {
-                _pokeResult = null;
-                _pokeResultName = null;
-                _ = InvokeAsync(StateHasChanged);
-            }
+            try { _pokeResult = null; _pokeResultName = null; _ = InvokeAsync(StateHasChanged); }
             catch { }
         }, null, 1500, Timeout.Infinite);
     }
@@ -617,29 +771,89 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         StateHasChanged();
     }
 
+    void OnTrackBSnooze(OverlayCharSnapshot c, int minutes)
+    {
+        var svc = CountdownOverlayManager.Find(c.Name);
+        if (svc == null) return;
+        ShowTbResult(c.Name, svc.SnoozeTrackBFromUi(minutes));
+        StateHasChanged();
+    }
+
+    void OnTrackBClear(OverlayCharSnapshot c)
+    {
+        CountdownOverlayManager.Find(c.Name)?.ClearTrackBAlert();
+        StateHasChanged();
+    }
+
+    void OnTrackBComplete(OverlayCharSnapshot c)
+    {
+        var svc = CountdownOverlayManager.Find(c.Name);
+        if (svc == null) return;
+        ShowTbResult(c.Name, svc.CompleteTrackBFromUi());
+        StateHasChanged();
+    }
+
+    void ShowTbResult(string name, string text)
+    {
+        _tbResultName = name; _tbResult = text;
+        _tbClearTimer?.Dispose();
+        _tbClearTimer = new Timer(_ =>
+        {
+            try { _tbResult = null; _tbResultName = null; _ = InvokeAsync(StateHasChanged); }
+            catch { }
+        }, null, 1800, Timeout.Infinite);
+    }
+
+    void OnBombardStop(OverlayCharSnapshot c)
+    {
+        var svc = CountdownOverlayManager.Find(c.Name);
+        if (svc == null) return;
+        ShowBbResult(c.Name, svc.StopBombardFromUi(c.BombardLeadId));
+        StateHasChanged();
+    }
+
+    void OnBombardClearAll(OverlayCharSnapshot c)
+    {
+        var svc = CountdownOverlayManager.Find(c.Name);
+        if (svc == null) return;
+        ShowBbResult(c.Name, svc.ClearAllBombardFromUi());
+        StateHasChanged();
+    }
+
+    void ShowBbResult(string name, string text)
+    {
+        _bbResultName = name; _bbResult = text;
+        _bbClearTimer?.Dispose();
+        _bbClearTimer = new Timer(_ =>
+        {
+            try { _bbResult = null; _bbResultName = null; _ = InvokeAsync(StateHasChanged); }
+            catch { }
+        }, null, 1800, Timeout.Infinite);
+    }
+
+    static string TrackBModeShort(string? mode) => (mode ?? "Poke").Trim() switch
+    {
+        "Silent" => "静默",
+        "Bubble" => "轻气泡",
+        "QQ" => "QQ私聊",
+        _ => "AI跟进",
+    };
+
     #endregion
 
     #region 详情卡开合
 
     void OpenCard(string name)
     {
-        _closeTimer?.Dispose();
-        _closeTimer = null;
-        if (_openName == name)
-            return;
+        _closeTimer?.Dispose(); _closeTimer = null;
+        if (_openName == name) return;
         _openName = name;
         StateHasChanged();
     }
 
-    /// <summary>
-    /// 延迟收起：鼠标从胶囊移向卡片时会经过一小段空隙（或经过一次重渲染），
-    /// 立刻收起会导致"鼠标往下想点卡片，卡片就没了"。这里给 260ms 宽限，期间移进卡片（wrapper 的子元素）
-    /// 会触发 again 的 mouseenter 把计时器取消掉。
-    /// </summary>
     void ScheduleCloseCard(string name)
     {
-        if (_dragName != null)
-            return;
+        if (_dragName != null) return;
         _closeTimer?.Dispose();
         _closeTimer = new Timer(_ =>
         {
@@ -657,38 +871,26 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     void CloseCard(int delayMs)
     {
-        _closeTimer?.Dispose();
-        _closeTimer = null;
-        if (delayMs <= 0)
-        {
-            _openName = null;
-            return;
-        }
+        _closeTimer?.Dispose(); _closeTimer = null;
+        if (delayMs <= 0) { _openName = null; return; }
         _ = Task.Delay(delayMs).ContinueWith(_ =>
         {
-            try
-            {
-                _openName = null;
-                _ = InvokeAsync(StateHasChanged);
-            }
+            try { _openName = null; _ = InvokeAsync(StateHasChanged); }
             catch { }
         });
     }
 
     #endregion
 
-    #region JS 辅助（全部可失败：失败只是失去边界钳制与避让）
+    #region JS 辅助
 
     async Task EnsureJsAsync()
     {
-        if (_jsReady)
-            return;
-        if ((DateTime.Now - _jsLastTry).TotalSeconds < 30)
-            return;   //失败后 30 秒再试：页面导航、脚本被清掉之后能自愈，又不会每拍都去撞失败路径
+        if (_jsReady) return;
+        if ((DateTime.Now - _jsLastTry).TotalSeconds < 30) return;
         _jsLastTry = DateTime.Now;
         try
         {
-            // __sebOvProbe → [锚点右边缘, 锚点顶边, 锚点高, 避让挂件右边缘, 避让挂件顶边, 视口宽, 视口高]
             await Js.InvokeVoidAsync("eval",
                 "window.__sebOvRect=function(e){var r=e.getBoundingClientRect();return [r.left,r.top,r.width,r.height]};" +
                 "window.__sebOvProbe=function(){var o=[0,0,0,0,0,0,0];try{" +
@@ -714,25 +916,16 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         }
     }
 
-    /// <summary>
-    /// 探测『展开思考』锚点、其它插件注入挂件的右边缘与视口尺寸。
-    /// 编组以「障碍物右边缘 + 间隙」为起点向右排（见 <see cref="GroupStyle"/>），
-    /// 因此避让其它插件挂件是往**右**让，而不是压过去或往左挤。
-    /// 只有开启了避让开关的角色才去探测避让挂件；JS 不可用时全部退回默认值。
-    /// </summary>
     async Task RefreshChromeAsync()
     {
         try
         {
             await EnsureJsAsync();
-            if (_jsReady == false)
-                return;
+            if (_jsReady == false) return;
             double[] p = await Js.InvokeAsync<double[]>("__sebOvProbe");
-            if (p.Length < 7)
-                return;
+            if (p.Length < 7) return;
             if (p[0] > 0)
             {
-                //探到锚点才更新：切到别的页面（锚点不在）时保持原地，不要跳回窗口右上角
                 _anchorRight = p[0];
                 _anchorTop = p[1];
                 _anchorH = p[2];
@@ -758,8 +951,11 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     static string ColorOf(string code) => code switch
     {
+        "stall" => "#dc2626",
         "sleep" => "#8b5cf6",
         "work" => "#3b82f6",
+        "study" => "#10b981",
+        "break" => "#0ea5e9",
         "game" => "#f59e0b",
         "cute" => "#f472b6",
         "dnd" => "#6b7280",
@@ -767,7 +963,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
         _ => "#ec4899",
     };
 
-    /// <summary>倒计时目标：睡眠显示睡醒时刻（等主人唤醒时为 null），其余显示下次自主活跃</summary>
     static long? TargetOf(OverlayCharSnapshot c)
         => c.StateCode == "sleep" ? (c.SleepAwaitingUser ? null : c.SleepEndMs) : c.NextMs;
 
@@ -790,7 +985,6 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
 
     static string FmtClock(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("HH:mm:ss");
 
-    /// <summary>间隔进度环（纯 SVG 字符串，随渲染重算）</summary>
     static string RingSvg(OverlayCharSnapshot c, long now, string col)
     {
         if (c.IntervalEndMs <= c.IntervalStartMs)
@@ -807,6 +1001,8 @@ public class CountdownOverlayWidget : ComponentBase, IDisposable
     const string WidgetCss =
         "<style>" +
         "@keyframes sebOvPulse{50%{transform:translateY(-1px) scale(1.04)}}" +
+        "@keyframes sebTbFlash{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.55)}50%{box-shadow:0 0 8px 2px rgba(245,158,11,.85)}}" +
+        "@keyframes sebBbPulse{0%,100%{box-shadow:0 0 0 0 rgba(225,29,72,.35)}50%{box-shadow:0 0 8px 2px rgba(225,29,72,.75)}}" +
         ".sebOvPill.drag{cursor:grabbing;opacity:.92;box-shadow:0 10px 26px rgba(23,27,40,.3)!important}" +
         ".sebOvPill button{font-family:inherit}" +
         "</style>";
