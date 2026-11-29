@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -30,12 +31,36 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
     // ========== 报点模式新增表单 ==========
     string _reportModeName = "";
     string _reportModePrompt = "";
-    // 新模式的独立活跃机制（勾选「独立计时」后生效，默认沿用全局）
     bool _reportModeIndependent;
+    TimingMode _reportModeTimingMode = TimingMode.Exponential;
     int _reportModeInterval = 90;
     int _reportModeOffset = 30;
     int _reportModeMultiplier = 3;
     int _reportModeMaxRetry = 4;
+    int _reportModeStepSeconds = 30;
+    int _reportModeMaxIntervalSeconds = 0;
+    string _reportModeSequence = "30,60,180,300";
+    bool _reportModeSequenceLoop = true;
+    string _reportModeClockTimes = "09:00,12:00,18:00";
+    string _reportModeTimeWindow = "";
+    bool _reportModeResetOnInteraction = true;
+
+    // ========== Track B 自建/多开新增表单 ==========
+    string _tbNewName = "";
+    string? _tbNewBoundMode = null;
+    bool _tbNewFollowBoundTiming = true;
+    string _tbNewPrompt = "";
+    string _tbNewTriggerMode = "Poke";
+    TimingMode _tbNewTimingMode = TimingMode.Fixed;
+    int _tbNewInterval = 900;
+    int _tbNewStep = 60;
+    int _tbNewMaxInterval = 0;
+    string _tbNewSeq = "300,600,900,1800";
+    bool _tbNewSeqLoop = true;
+    string _tbNewClockTimes = "10:00,15:00,20:00";
+    string _tbNewTimeWindow = "";
+    int _tbNewMaxTimes = 0;
+    bool _tbNewResetOnInteraction = true;
 
     // ========== 实时状态刷新 ==========
     System.Timers.Timer? _refreshTimer;
@@ -173,10 +198,18 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
             Name = _reportModeName.Trim(),
             Prompt = _reportModePrompt,
             IndependentActivity = _reportModeIndependent,
-            IntervalSeconds = Math.Max(10, _reportModeInterval),
+            TimingMode = _reportModeTimingMode,
+            IntervalSeconds = Math.Max(5, _reportModeInterval),
             RandomOffsetSeconds = Math.Max(0, _reportModeOffset),
             IntervalMultiplier = Math.Max(1, _reportModeMultiplier),
             MaxRetryCount = Math.Clamp(_reportModeMaxRetry, 0, 20),
+            StepSeconds = Math.Max(0, _reportModeStepSeconds),
+            MaxIntervalSeconds = Math.Max(0, _reportModeMaxIntervalSeconds),
+            SequenceSeconds = string.IsNullOrWhiteSpace(_reportModeSequence) ? "30,60,180,300" : _reportModeSequence.Trim(),
+            SequenceLoop = _reportModeSequenceLoop,
+            ClockTimes = string.IsNullOrWhiteSpace(_reportModeClockTimes) ? "09:00,12:00,18:00" : _reportModeClockTimes.Trim(),
+            ActiveTimeWindow = _reportModeTimeWindow?.Trim() ?? "",
+            ResetOnInteraction = _reportModeIndependent ? _reportModeResetOnInteraction : null,
         });
         _reportModeName = "";
         _reportModePrompt = "";
@@ -184,22 +217,102 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         StateHasChanged();
     }
 
-    /// <summary>勾选「独立计时」时把全局活跃参数复制为默认值，方便在其基础上微调</summary>
     void SyncReportModeParamsFromGlobal()
     {
-        _reportModeInterval = Math.Max(10, Configuration.UpdateInterval);
+        _reportModeTimingMode = Configuration.UpdateTimingMode;
+        _reportModeInterval = Math.Max(5, Configuration.UpdateInterval);
         _reportModeOffset = Math.Max(0, Configuration.UpdateRandomOffset);
         _reportModeMultiplier = Math.Max(1, Configuration.UpdateIntervalMultiplier);
         _reportModeMaxRetry = Math.Clamp(Configuration.UpdateMaxRetryCount, 0, 20);
+        _reportModeStepSeconds = Math.Max(0, Configuration.UpdateStepSeconds);
+        _reportModeMaxIntervalSeconds = Math.Max(0, Configuration.UpdateMaxIntervalSeconds);
+        _reportModeSequence = Configuration.UpdateSequenceSeconds;
+        _reportModeSequenceLoop = Configuration.UpdateSequenceLoop;
+        _reportModeClockTimes = Configuration.UpdateClockTimes;
+        _reportModeTimeWindow = Configuration.UpdateActiveTimeWindow;
+        _reportModeResetOnInteraction = Configuration.ResetCountdownOnUserMessage;
     }
 
-    /// <summary>某个自定义报点模式的活跃机制展示文本</summary>
     string ReportModeActivityText(CustomReportMode mode) =>
         mode.IndependentActivity
-            ? $"独立计时 {Math.Max(10, mode.IntervalSeconds)}s±{Math.Max(0, mode.RandomOffsetSeconds)}"
-                + $" ×{Math.Max(1, mode.IntervalMultiplier)}^{Math.Clamp(mode.MaxRetryCount, 0, 20)}"
-            : $"沿用全局 {Math.Max(10, Configuration.UpdateInterval)}s±{Math.Max(0, Configuration.UpdateRandomOffset)}"
-                + $" ×{Math.Max(1, Configuration.UpdateIntervalMultiplier)}^{Math.Clamp(Configuration.UpdateMaxRetryCount, 0, 20)}";
+            ? $"独立 · {mode.ActivityText}"
+            : $"沿用全局 · {TimingEngine.FormatSummary(Configuration.GlobalTimingSpec())}";
+
+    void AddTrackBTask()
+    {
+        if (string.IsNullOrWhiteSpace(_tbNewName))
+            return;
+        string cleanName = _tbNewName.Trim();
+        if (Configuration.TrackBTasks.Any(t => string.Equals(t.Name, cleanName, StringComparison.OrdinalIgnoreCase)))
+            return;
+        Configuration.TrackBTasks.Add(new TrackBTaskItem
+        {
+            Name = cleanName,
+            BoundReportModeName = _tbNewBoundMode,
+            FollowBoundTiming = _tbNewFollowBoundTiming,
+            Prompt = _tbNewPrompt,
+            TriggerMode = _tbNewTriggerMode,
+            AutoLoop = _tbNewMaxTimes != 1,
+            MaxTimes = Math.Max(0, _tbNewMaxTimes),
+            TimingMode = _tbNewTimingMode,
+            IntervalSeconds = Math.Max(5, _tbNewInterval),
+            StepSeconds = Math.Max(0, _tbNewStep),
+            MaxIntervalSeconds = Math.Max(0, _tbNewMaxInterval),
+            SequenceSeconds = string.IsNullOrWhiteSpace(_tbNewSeq) ? "300,600,900,1800" : _tbNewSeq.Trim(),
+            SequenceLoop = _tbNewSeqLoop,
+            ClockTimes = string.IsNullOrWhiteSpace(_tbNewClockTimes) ? "10:00,15:00,20:00" : _tbNewClockTimes.Trim(),
+            ActiveTimeWindow = _tbNewTimeWindow?.Trim() ?? "",
+            ResetOnInteraction = _tbNewResetOnInteraction,
+        });
+        _tbNewName = "";
+        _tbNewPrompt = "";
+        _tbNewBoundMode = null;
+        StateHasChanged();
+    }
+
+    void SwitchTrackBInUi(string? target)
+    {
+        if (SafeModule != null)
+        {
+            SafeModule.SwitchTrackBFromUi(target);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                Configuration.TrackBEnabled = false;
+            }
+            else
+            {
+                var found = Configuration.TrackBTasks.FirstOrDefault(t => string.Equals(t.Name, target, StringComparison.OrdinalIgnoreCase));
+                Configuration.TrackBEnabled = true;
+                if (found != null)
+                {
+                    Configuration.ActiveTrackBTaskName = found.Name;
+                    Configuration.TrackBTaskName = found.Name;
+                    Configuration.TrackBBoundReportModeName = found.BoundReportModeName;
+                }
+                else
+                {
+                    Configuration.ActiveTrackBTaskName = null;
+                    Configuration.TrackBBoundReportModeName = target;
+                    Configuration.TrackBTaskName = target == "__DEFAULT__" ? "默认官方报点" : (target == "__STUDY__" ? "专注学习模式" : target);
+                }
+            }
+        }
+        StateHasChanged();
+    }
+
+    void RemoveTrackBTaskInUi(TrackBTaskItem item)
+    {
+        Configuration.TrackBTasks.Remove(item);
+        if (string.Equals(Configuration.ActiveTrackBTaskName, item.Name, StringComparison.OrdinalIgnoreCase))
+        {
+            Configuration.ActiveTrackBTaskName = null;
+            Configuration.TrackBEnabled = false;
+        }
+        StateHasChanged();
+    }
 
     /// <summary>切换某个模式的独立计时开关（关闭时保留参数值，方便再次开启）</summary>
     void ToggleReportModeIndependent(CustomReportMode mode, bool independent)
@@ -677,6 +790,9 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         __builder.AddAttribute(s++, "style", "margin-top:14px;");
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "style", "display:flex;gap:10px;flex-wrap:wrap;");
+        RenderStatusItem(__builder, ref s, "专注学习", Configuration.MasterStudyMode && Configuration.StudyModeEnabled, "#059669");
+        RenderStatusItem(__builder, ref s, "Track B 第二主轨", Configuration.MasterTrackBMode && Configuration.TrackBEnabled, "#0d9488");
+        RenderStatusItem(__builder, ref s, "连环催办", Configuration.MasterBombardMode && (SafeModule?.GetBombardTasksSnapshot().Any(t => t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending) ?? false), "#dc2626");
         RenderStatusItem(__builder, ref s, "游戏陪伴", Configuration.MasterGameMode && Configuration.GameModeEnabled, "#eb2f96");
         RenderStatusItem(__builder, ref s, "勿扰", Configuration.MasterDndMode && Configuration.DndModeEnabled, "#fa8c16");
         RenderStatusItem(__builder, ref s, "撒娇", Configuration.MasterCuteMode && Configuration.CuteModeEnabled, "#eb2f96");
@@ -704,6 +820,9 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         __builder.CloseElement();
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "class", "seb-grid");
+        RenderMasterSwitch(__builder, ref s, "专注学习", Configuration.MasterStudyMode, v => Configuration.MasterStudyMode = v);
+        RenderMasterSwitch(__builder, ref s, "第二主轨 (Track B)", Configuration.MasterTrackBMode, v => Configuration.MasterTrackBMode = v);
+        RenderMasterSwitch(__builder, ref s, "连环催办轰炸", Configuration.MasterBombardMode, v => Configuration.MasterBombardMode = v);
         RenderMasterSwitch(__builder, ref s, "游戏陪伴", Configuration.MasterGameMode, v => Configuration.MasterGameMode = v);
         RenderMasterSwitch(__builder, ref s, "睡眠", Configuration.MasterSleepMode, v => Configuration.MasterSleepMode = v);
         RenderMasterSwitch(__builder, ref s, "勿扰", Configuration.MasterDndMode, v => Configuration.MasterDndMode = v);
@@ -727,20 +846,59 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         __builder.AddContent(s++, "活跃机制");
         __builder.CloseElement();
 
-        // 报点参数
+        // 全局报点灵活计时策略
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "class", "seb-card");
+        RenderTimingStrategyEditor(
+            __builder, ref s,
+            titlePrefix: "全局默认报点计时策略",
+            mode: Configuration.UpdateTimingMode,
+            setMode: v => { Configuration.UpdateTimingMode = v; StateHasChanged(); },
+            interval: Configuration.UpdateInterval,
+            setInterval: v => Configuration.UpdateInterval = v,
+            getInterval: () => Configuration.UpdateInterval,
+            offset: Configuration.UpdateRandomOffset,
+            setOffset: v => Configuration.UpdateRandomOffset = v,
+            getOffset: () => Configuration.UpdateRandomOffset,
+            multiplier: Configuration.UpdateIntervalMultiplier,
+            setMultiplier: v => Configuration.UpdateIntervalMultiplier = v,
+            getMultiplier: () => Configuration.UpdateIntervalMultiplier,
+            maxRetry: Configuration.UpdateMaxRetryCount,
+            setMaxRetry: v => Configuration.UpdateMaxRetryCount = v,
+            getMaxRetry: () => Configuration.UpdateMaxRetryCount,
+            stepSeconds: Configuration.UpdateStepSeconds,
+            setStepSeconds: v => Configuration.UpdateStepSeconds = v,
+            getStepSeconds: () => Configuration.UpdateStepSeconds,
+            maxIntervalSeconds: Configuration.UpdateMaxIntervalSeconds,
+            setMaxIntervalSeconds: v => Configuration.UpdateMaxIntervalSeconds = v,
+            getMaxIntervalSeconds: () => Configuration.UpdateMaxIntervalSeconds,
+            sequenceSeconds: Configuration.UpdateSequenceSeconds,
+            setSequenceSeconds: v => Configuration.UpdateSequenceSeconds = v,
+            sequenceLoop: Configuration.UpdateSequenceLoop,
+            setSequenceLoop: v => { Configuration.UpdateSequenceLoop = v; StateHasChanged(); },
+            clockTimes: Configuration.UpdateClockTimes,
+            setClockTimes: v => Configuration.UpdateClockTimes = v,
+            timeWindow: Configuration.UpdateActiveTimeWindow,
+            setTimeWindow: v => Configuration.UpdateActiveTimeWindow = v,
+            dayBits: Configuration.UpdateActiveDayBits,
+            toggleDayBit: day => { Configuration.UpdateActiveDayBits ^= (1 << (int)day); StateHasChanged(); }
+        );
         __builder.OpenElement(s++, "div");
-        __builder.AddAttribute(s++, "class", "seb-grid");
-        RenderNumberField(__builder, ref s, "基础间隔 (秒)", Configuration.UpdateInterval, 20, 86400, v => Configuration.UpdateInterval = v, () => Configuration.UpdateInterval);
-        RenderNumberField(__builder, ref s, "随机偏移 (秒)", Configuration.UpdateRandomOffset, 0, 3600, v => Configuration.UpdateRandomOffset = v, () => Configuration.UpdateRandomOffset);
-        RenderNumberField(__builder, ref s, "间隔倍数", Configuration.UpdateIntervalMultiplier, 1, 10, v => Configuration.UpdateIntervalMultiplier = v, () => Configuration.UpdateIntervalMultiplier);
-        RenderNumberField(__builder, ref s, "最大翻倍次数", Configuration.UpdateMaxRetryCount, 0, 20, v => Configuration.UpdateMaxRetryCount = v, () => Configuration.UpdateMaxRetryCount);
+        __builder.AddAttribute(s++, "class", "seb-row");
+        __builder.AddAttribute(s++, "style", "margin-top:12px;padding-top:10px;border-top:1px dashed #f0d7e6;");
+        __builder.OpenElement(s++, "div");
+        __builder.AddAttribute(s++, "style", "flex:1;");
+        __builder.OpenElement(s++, "div");
+        __builder.AddAttribute(s++, "style", "font-weight:600;color:#7c2d5a;font-size:13px;");
+        __builder.AddContent(s++, "主人发送对话时重置倒计时");
         __builder.CloseElement();
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "class", "seb-desc");
-        __builder.AddContent(s++, "下次间隔 = (基础间隔 ± 随机偏移) × 间隔倍数 ^ min(连续触发次数, 最大翻倍次数)。收到主人消息后连续次数重置为 0。"
-            + "注意：在「报点模式」中开启了「独立计时」的自定义模式会使用它自己的一组参数，不受这里影响。");
+        __builder.AddAttribute(s++, "style", "margin:2px 0 0 0;");
+        __builder.AddContent(s++, "开启（默认）：发消息后立即将连击归零并重排倒计时；关闭：对话不打断周期或时刻表节奏。");
+        __builder.CloseElement();
+        __builder.CloseElement();
+        RenderSwitch(__builder, ref s, Configuration.ResetCountdownOnUserMessage, v => Configuration.ResetCountdownOnUserMessage = v);
         __builder.CloseElement();
         __builder.CloseElement();
 
@@ -770,7 +928,7 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "class", "seb-desc");
         __builder.AddAttribute(s++, "style", "margin:8px 0 0 0;");
-        __builder.AddContent(s++, $"最近一次重置：{LastResetText}");
+        __builder.AddContent(s++, $"最近一次重置：{LastResetText ?? string.Empty}");
         __builder.CloseElement();
         __builder.CloseElement();
 
@@ -818,9 +976,9 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         // 提示词
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "style", "margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;");
-        RenderTextAreaCard(__builder, ref s, "启动报点", "程序启动/重载时附加发送的提示", Configuration.StartPrompt, v => Configuration.StartPrompt = v);
-        RenderTextAreaCard(__builder, ref s, "关闭报点", "程序关闭时附加发送的提示", Configuration.DestroyPrompt, v => Configuration.DestroyPrompt = v);
-        RenderTextAreaCard(__builder, ref s, "周期报点", "每次自主活跃报点时附加发送的提示（未启用自定义报点模式时生效）", Configuration.UpdatePrompt, v => Configuration.UpdatePrompt = v);
+        RenderTextAreaCard(__builder, ref s, "启动报点", "程序启动/重载时附加发送的提示", Configuration.StartPrompt ?? "", v => Configuration.StartPrompt = v);
+        RenderTextAreaCard(__builder, ref s, "关闭报点", "程序关闭时附加发送的提示", Configuration.DestroyPrompt ?? "", v => Configuration.DestroyPrompt = v);
+        RenderTextAreaCard(__builder, ref s, "周期报点", "每次自主活跃报点时附加发送的提示（未启用自定义报点模式时生效）", Configuration.UpdatePrompt ?? "", v => Configuration.UpdatePrompt = v);
         __builder.CloseElement();
         __builder.CloseElement();
 
@@ -926,7 +1084,7 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "style", "display:flex;flex-direction:column;gap:8px;margin-top:10px;");
         // 默认官方
-        RenderReportModeItem(__builder, ref s, null, "默认官方报点", Configuration.UpdatePrompt, IsReportModeActive(null), () => SwitchReportModeInUi(null), null);
+        RenderReportModeItem(__builder, ref s, null, "默认官方报点", Configuration.UpdatePrompt ?? "", IsReportModeActive(null), () => SwitchReportModeInUi(null), null);
         // 自定义模式
         foreach (CustomReportMode mode in Configuration.CustomReportModes)
         {
@@ -992,12 +1150,50 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         if (_reportModeIndependent)
         {
             __builder.OpenElement(s++, "div");
-            __builder.AddAttribute(s++, "class", "seb-grid");
-            __builder.AddAttribute(s++, "style", "margin-top:12px;");
-            RenderNumberField(__builder, ref s, "独立基础间隔 (秒)", _reportModeInterval, 10, 86400, v => _reportModeInterval = v, () => _reportModeInterval);
-            RenderNumberField(__builder, ref s, "独立随机偏移 (秒)", _reportModeOffset, 0, 3600, v => _reportModeOffset = v, () => _reportModeOffset);
-            RenderNumberField(__builder, ref s, "独立间隔倍数", _reportModeMultiplier, 1, 10, v => _reportModeMultiplier = v, () => _reportModeMultiplier);
-            RenderNumberField(__builder, ref s, "独立最大翻倍次数", _reportModeMaxRetry, 0, 20, v => _reportModeMaxRetry = v, () => _reportModeMaxRetry);
+            __builder.AddAttribute(s++, "style", "margin-top:12px;padding:12px;background:#fff8fc;border:1px solid #f7d9ea;border-radius:12px;");
+            RenderTimingStrategyEditor(
+                __builder, ref s,
+                titlePrefix: "新模式独立计时策略",
+                mode: _reportModeTimingMode,
+                setMode: v => { _reportModeTimingMode = v; StateHasChanged(); },
+                interval: _reportModeInterval,
+                setInterval: v => _reportModeInterval = v,
+                getInterval: () => _reportModeInterval,
+                offset: _reportModeOffset,
+                setOffset: v => _reportModeOffset = v,
+                getOffset: () => _reportModeOffset,
+                multiplier: _reportModeMultiplier,
+                setMultiplier: v => _reportModeMultiplier = v,
+                getMultiplier: () => _reportModeMultiplier,
+                maxRetry: _reportModeMaxRetry,
+                setMaxRetry: v => _reportModeMaxRetry = v,
+                getMaxRetry: () => _reportModeMaxRetry,
+                stepSeconds: _reportModeStepSeconds,
+                setStepSeconds: v => _reportModeStepSeconds = v,
+                getStepSeconds: () => _reportModeStepSeconds,
+                maxIntervalSeconds: _reportModeMaxIntervalSeconds,
+                setMaxIntervalSeconds: v => _reportModeMaxIntervalSeconds = v,
+                getMaxIntervalSeconds: () => _reportModeMaxIntervalSeconds,
+                sequenceSeconds: _reportModeSequence,
+                setSequenceSeconds: v => _reportModeSequence = v,
+                sequenceLoop: _reportModeSequenceLoop,
+                setSequenceLoop: v => { _reportModeSequenceLoop = v; StateHasChanged(); },
+                clockTimes: _reportModeClockTimes,
+                setClockTimes: v => _reportModeClockTimes = v,
+                timeWindow: _reportModeTimeWindow,
+                setTimeWindow: v => _reportModeTimeWindow = v,
+                dayBits: 0,
+                toggleDayBit: null
+            );
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-row");
+            __builder.AddAttribute(s++, "style", "margin-top:8px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+            __builder.AddContent(s++, "主人互动时重置本模式倒计时");
+            __builder.CloseElement();
+            RenderSwitch(__builder, ref s, _reportModeResetOnInteraction, v => _reportModeResetOnInteraction = v);
+            __builder.CloseElement();
             __builder.CloseElement();
         }
 
@@ -1789,6 +1985,391 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         }
         __builder.CloseElement();
 
+        // ========== 六、专注学习模式（StudyMode 45+10） ==========
+        __builder.OpenElement(s++, "div");
+        __builder.AddAttribute(s++, "class", "seb-section");
+        RenderCollapseTitle(__builder, ref s, "study", "专注学习模式（45+10 专注督导）", Configuration.MasterStudyMode);
+        if (SectionOpen("study", Configuration.MasterStudyMode))
+        {
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-card");
+            RenderModeHeader(__builder, ref s, "study_inner", "启用专注学习模式",
+                "45 分钟专注冲刺 + 10 分钟放风休息，采用阶梯退避巡检，自动同步黑盒「低头 30 秒抓包」触发器。",
+                Configuration.StudyModeEnabled, Configuration.MasterStudyMode,
+                v =>
+                {
+                    Configuration.StudyModeEnabled = v;
+                    SafeModule?.SyncStudyModeTrigger(v);
+                });
+
+            if (SafeModule is { } modStudy)
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;padding:10px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;align-items:center;justify-content:space-between;");
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "font-size:12px;color:#166534;font-weight:600;");
+                __builder.AddContent(s++, $"实时状态：{(modStudy.IsStudyBreakPhaseNow ? "放风休息阶段" : "专注冲刺阶段")} · Lv.{modStudy.StudyFocusLevelNow}");
+                __builder.CloseElement();
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "display:flex;gap:6px;");
+                RenderMiniActionBtn(__builder, ref s, "开启专注", "#059669", () => modStudy.StartStudySession(Configuration.StudySessionMinutes));
+                RenderMiniActionBtn(__builder, ref s, "转入放风", "#0284c7", () => modStudy.StartStudyBreak(Configuration.StudyBreakMinutes));
+                RenderMiniActionBtn(__builder, ref s, "分心清零", "#d97706", () => modStudy.ResetStudyFocus("面板手动重置"));
+                RenderMiniActionBtn(__builder, ref s, "退出学习", "#dc2626", () => modStudy.ExitStudyMode());
+                __builder.CloseElement();
+                __builder.CloseElement();
+            }
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-grid");
+            __builder.AddAttribute(s++, "style", "margin-top:12px;");
+            RenderNumberField(__builder, ref s, "基础巡检间隔 (秒)", Configuration.StudyBaseIntervalSeconds, 10, 600, v => Configuration.StudyBaseIntervalSeconds = v, () => Configuration.StudyBaseIntervalSeconds);
+            RenderNumberField(__builder, ref s, "专注阶梯步进 (秒)", Configuration.StudyStepSeconds, 1, 300, v => Configuration.StudyStepSeconds = v, () => Configuration.StudyStepSeconds);
+            RenderNumberField(__builder, ref s, "最大巡检封顶 (秒)", Configuration.StudyMaxIntervalSeconds, 30, 3600, v => Configuration.StudyMaxIntervalSeconds = v, () => Configuration.StudyMaxIntervalSeconds);
+            RenderNumberField(__builder, ref s, "专注目标时长 (分钟)", Configuration.StudySessionMinutes, 5, 180, v => Configuration.StudySessionMinutes = v, () => Configuration.StudySessionMinutes);
+            RenderNumberField(__builder, ref s, "放风休息时长 (分钟)", Configuration.StudyBreakMinutes, 1, 60, v => Configuration.StudyBreakMinutes = v, () => Configuration.StudyBreakMinutes);
+            RenderNumberField(__builder, ref s, "放风巡检间隔 (秒)", Configuration.StudyBreakIntervalSeconds, 30, 1800, v => Configuration.StudyBreakIntervalSeconds = v, () => Configuration.StudyBreakIntervalSeconds);
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:12px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "class", "seb-label");
+            __builder.AddContent(s++, "专注阶段督导提示词");
+            __builder.CloseElement();
+            __builder.OpenComponent<TextArea>(s++);
+            __builder.AddComponentParameter(s++, "Rows", 2u);
+            __builder.AddComponentParameter(s++, "Value", Configuration.StudyPrompt);
+            __builder.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, v => Configuration.StudyPrompt = v));
+            __builder.CloseComponent();
+            __builder.CloseElement();
+            __builder.CloseElement();
+        }
+        __builder.CloseElement();
+
+        // ========== 七、Track B 第二主轨（自建任务库 & 多开主任务并行开关） ==========
+        __builder.OpenElement(s++, "div");
+        __builder.AddAttribute(s++, "class", "seb-section");
+        RenderCollapseTitle(__builder, ref s, "trackb", "第二主轨（Track B · 自建库与一键多开）", Configuration.MasterTrackBMode);
+        if (SectionOpen("trackb", Configuration.MasterTrackBMode))
+        {
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-card");
+
+            // 顶部：当前并行轨道运行状态栏
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "padding:12px;border-radius:12px;background:#f0fdfa;border:1px solid #99f6e4;");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;");
+            __builder.OpenElement(s++, "div");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "font-weight:700;color:#115e59;font-size:14px;");
+            string tbHeader = Configuration.TrackBEnabled
+                ? $"并行运行中：{SafeModule?.CurrentTrackBTask ?? Configuration.TrackBTaskName}（{SafeModule?.CurrentTrackBSourceLabel ?? "已开启"} · {SafeModule?.CurrentTrackBMode ?? Configuration.TrackBTriggerMode}）"
+                : "第二主轨当前未开启";
+            __builder.AddContent(s++, tbHeader);
+            __builder.CloseElement();
+            if (Configuration.TrackBEnabled && SafeModule?.TrackBNextActivityTime is DateTime tbNext)
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "font-size:12px;color:#0f766e;margin-top:2px;");
+                __builder.AddContent(s++, $"下次触发：{tbNext:HH:mm:ss}（剩 {FormatRemaining(tbNext - DateTime.Now)}） · 已触发 {SafeModule.TrackBTriggeredCount} 次");
+                __builder.CloseElement();
+            }
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "display:flex;gap:6px;align-items:center;");
+            if (Configuration.TrackBEnabled && SafeModule != null)
+            {
+                RenderMiniActionBtn(__builder, ref s, "+5m顺延", "#0d9488", () => { SafeModule.SnoozeTrackBFromUi(5); StateHasChanged(); });
+                RenderMiniActionBtn(__builder, ref s, "停用B轨", "#dc2626", () => SwitchTrackBInUi(null));
+            }
+            RenderSwitch(__builder, ref s, Configuration.TrackBEnabled, v => { if (v) SwitchTrackBInUi(Configuration.ActiveTrackBTaskName ?? Configuration.TrackBBoundReportModeName ?? "__DEFAULT__"); else SwitchTrackBInUi(null); });
+            __builder.CloseElement();
+            __builder.CloseElement();
+            __builder.CloseElement();
+
+            // 一键多开主任务区
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:12px;padding:10px 12px;background:#fff8fc;border:1px solid #f5d8e9;border-radius:12px;");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "font-weight:600;color:#7c2d5a;font-size:13px;margin-bottom:8px;");
+            __builder.AddContent(s++, "一键多开主任务模式（作为平行第二主轨同步运行，与主轨互不干扰）");
+            __builder.CloseElement();
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "display:flex;flex-wrap:wrap;gap:6px;");
+            bool isDefMulti = Configuration.TrackBEnabled && string.IsNullOrWhiteSpace(Configuration.ActiveTrackBTaskName) && Configuration.TrackBBoundReportModeName == "__DEFAULT__";
+            RenderOptionChip(__builder, ref s, "多开·默认官方报点", isDefMulti, () => SwitchTrackBInUi("__DEFAULT__"), "#0d9488");
+            bool isStudyMulti = Configuration.TrackBEnabled && string.IsNullOrWhiteSpace(Configuration.ActiveTrackBTaskName) && Configuration.TrackBBoundReportModeName == "__STUDY__";
+            RenderOptionChip(__builder, ref s, "多开·专注学习模式", isStudyMulti, () => SwitchTrackBInUi("__STUDY__"), "#059669");
+            foreach (var rm in Configuration.CustomReportModes.Where(m => m.Enabled))
+            {
+                bool isRmMulti = Configuration.TrackBEnabled && string.IsNullOrWhiteSpace(Configuration.ActiveTrackBTaskName) && string.Equals(Configuration.TrackBBoundReportModeName, rm.Name, StringComparison.OrdinalIgnoreCase);
+                string rmName = rm.Name;
+                RenderOptionChip(__builder, ref s, $"多开·{rmName}", isRmMulti, () => SwitchTrackBInUi(rmName), "#0d9488");
+            }
+            __builder.CloseElement();
+            __builder.CloseElement();
+
+            // 自建 Track B 任务库列表
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:14px;");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "font-weight:600;color:#7c2d5a;font-size:13px;margin-bottom:8px;");
+            __builder.AddContent(s++, $"Track B 自建任务库 ({Configuration.TrackBTasks.Count}) · 点击卡片激活");
+            __builder.CloseElement();
+            if (Configuration.TrackBTasks.Count == 0)
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "class", "seb-desc");
+                __builder.AddContent(s++, "暂无自建 Track B 任务，可在下方表单创建纯自建提醒，或创建一个绑定多开主模式的常驻副轨配置。");
+                __builder.CloseElement();
+            }
+            else
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "display:flex;flex-direction:column;gap:8px;");
+                foreach (var tbItem in Configuration.TrackBTasks.ToList())
+                {
+                    bool tbActive = Configuration.TrackBEnabled && string.Equals(Configuration.ActiveTrackBTaskName, tbItem.Name, StringComparison.OrdinalIgnoreCase);
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", $"padding:10px 14px;border-radius:12px;border:1px solid {(tbActive ? "#0d9488" : "#ffe3f0")};background:{(tbActive ? "#f0fdfa" : "#fff5fa")};");
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", "display:flex;align-items:center;justify-content:space-between;gap:10px;");
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", "flex:1;cursor:pointer;");
+                    __builder.AddAttribute(s++, "onclick", () => SwitchTrackBInUi(tbItem.Name));
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", "font-weight:600;color:#115e59;");
+                    __builder.AddContent(s++, $"{(tbActive ? "● [运行中] " : "○ ")}{tbItem.Name}");
+                    __builder.CloseElement();
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", "font-size:12px;color:#6b7280;margin-top:2px;");
+                    __builder.AddContent(s++, tbItem.SummaryText);
+                    __builder.CloseElement();
+                    __builder.CloseElement();
+                    RenderMiniActionBtn(__builder, ref s, "删除", "#dc2626", () => RemoveTrackBTaskInUi(tbItem));
+                    __builder.CloseElement();
+                    __builder.CloseElement();
+                }
+                __builder.CloseElement();
+            }
+            __builder.CloseElement();
+
+            // 新增 Track B 任务表单
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:14px;border-top:1px dashed #f0d7e6;padding-top:14px;");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "font-weight:600;color:#7c2d5a;font-size:13px;margin-bottom:8px;");
+            __builder.AddContent(s++, "新增 Track B 任务");
+            __builder.CloseElement();
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-row");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "flex:1;min-width:150px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "class", "seb-label");
+            __builder.AddContent(s++, "任务名称");
+            __builder.CloseElement();
+            __builder.OpenComponent<Input<string>>(s++);
+            __builder.AddComponentParameter(s++, "Placeholder", "如：喝水提醒 / 英语单词副轨");
+            __builder.AddComponentParameter(s++, "Value", _tbNewName);
+            __builder.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, v => _tbNewName = v));
+            __builder.CloseComponent();
+            __builder.CloseElement();
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "flex:2;min-width:220px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "class", "seb-label");
+            __builder.AddContent(s++, "提示词（多开主模式时留空即自动复用主模式提示词）");
+            __builder.CloseElement();
+            __builder.OpenComponent<Input<string>>(s++);
+            __builder.AddComponentParameter(s++, "Placeholder", "提醒主体内容或留空自动继承主模式提示词");
+            __builder.AddComponentParameter(s++, "Value", _tbNewPrompt);
+            __builder.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, v => _tbNewPrompt = v));
+            __builder.CloseComponent();
+            __builder.CloseElement();
+            __builder.CloseElement();
+
+            // 多开模式绑定选择条
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "class", "seb-label");
+            __builder.AddContent(s++, "绑定多开主模式（可选）");
+            __builder.CloseElement();
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "display:flex;flex-wrap:wrap;gap:6px;");
+            RenderOptionChip(__builder, ref s, "纯自建任务", _tbNewBoundMode == null, () => { _tbNewBoundMode = null; StateHasChanged(); });
+            RenderOptionChip(__builder, ref s, "多开·默认", _tbNewBoundMode == "__DEFAULT__", () => { _tbNewBoundMode = "__DEFAULT__"; StateHasChanged(); }, "#0d9488");
+            RenderOptionChip(__builder, ref s, "多开·学习模式", _tbNewBoundMode == "__STUDY__", () => { _tbNewBoundMode = "__STUDY__"; StateHasChanged(); }, "#059669");
+            foreach (var rm in Configuration.CustomReportModes)
+            {
+                string rmName = rm.Name;
+                RenderOptionChip(__builder, ref s, $"多开·{rmName}", string.Equals(_tbNewBoundMode, rmName, StringComparison.OrdinalIgnoreCase), () => { _tbNewBoundMode = rmName; StateHasChanged(); }, "#0d9488");
+            }
+            __builder.CloseElement();
+            __builder.CloseElement();
+
+            // 派发渠道选择条
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "class", "seb-label");
+            __builder.AddContent(s++, "触发派发方式");
+            __builder.CloseElement();
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "display:flex;flex-wrap:wrap;gap:6px;");
+            foreach (var (k, lbl) in new[] { ("Poke", "Poke (唤醒AI说话)"), ("Bubble", "Bubble (仅桌宠轻气泡·零token)"), ("QQ", "QQ (直推主人私聊)"), ("Silent", "Silent (仅挂件闪烁)") })
+            {
+                string modeKey = k;
+                RenderOptionChip(__builder, ref s, lbl, _tbNewTriggerMode == modeKey, () => { _tbNewTriggerMode = modeKey; StateHasChanged(); }, "#0d9488");
+            }
+            __builder.CloseElement();
+            __builder.CloseElement();
+
+            if (_tbNewBoundMode != null)
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "class", "seb-row");
+                __builder.AddAttribute(s++, "style", "margin-top:10px;");
+                __builder.OpenElement(s++, "span");
+                __builder.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+                __builder.AddContent(s++, "沿用被多开主模式自身的计时设置（关闭则在下方配置独立节奏）");
+                __builder.CloseElement();
+                RenderSwitch(__builder, ref s, _tbNewFollowBoundTiming, v => { _tbNewFollowBoundTiming = v; StateHasChanged(); });
+                __builder.CloseElement();
+            }
+
+            if (_tbNewBoundMode == null || _tbNewFollowBoundTiming == false)
+            {
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "margin-top:10px;padding:10px;background:#fff8fc;border:1px solid #f7d9ea;border-radius:10px;");
+                RenderTimingStrategyEditor(
+                    __builder, ref s,
+                    titlePrefix: "Track B 任务计时策略",
+                    mode: _tbNewTimingMode,
+                    setMode: v => { _tbNewTimingMode = v; StateHasChanged(); },
+                    interval: _tbNewInterval,
+                    setInterval: v => _tbNewInterval = v,
+                    getInterval: () => _tbNewInterval,
+                    offset: 0, setOffset: _ => { }, getOffset: () => 0,
+                    multiplier: 2, setMultiplier: _ => { }, getMultiplier: () => 2,
+                    maxRetry: 3, setMaxRetry: _ => { }, getMaxRetry: () => 3,
+                    stepSeconds: _tbNewStep, setStepSeconds: v => _tbNewStep = v, getStepSeconds: () => _tbNewStep,
+                    maxIntervalSeconds: _tbNewMaxInterval, setMaxIntervalSeconds: v => _tbNewMaxInterval = v, getMaxIntervalSeconds: () => _tbNewMaxInterval,
+                    sequenceSeconds: _tbNewSeq, setSequenceSeconds: v => _tbNewSeq = v,
+                    sequenceLoop: _tbNewSeqLoop, setSequenceLoop: v => { _tbNewSeqLoop = v; StateHasChanged(); },
+                    clockTimes: _tbNewClockTimes, setClockTimes: v => _tbNewClockTimes = v,
+                    timeWindow: _tbNewTimeWindow, setTimeWindow: v => _tbNewTimeWindow = v,
+                    dayBits: 0, toggleDayBit: null
+                );
+                __builder.CloseElement();
+            }
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-grid");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            RenderNumberField(__builder, ref s, "最大触发次数 (0=无限)", _tbNewMaxTimes, 0, 9999, v => _tbNewMaxTimes = v, () => _tbNewMaxTimes);
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-row");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+            __builder.AddContent(s++, "在挂件胶囊中显示 Track B 副轨徽标");
+            __builder.CloseElement();
+            RenderSwitch(__builder, ref s, Configuration.TrackBShowInOverlay, v => Configuration.TrackBShowInOverlay = v);
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "style", "margin-top:12px;");
+            __builder.OpenComponent<Button>(s++);
+            __builder.AddComponentParameter(s++, "Type", RuntimeHelpers.TypeCheck((ButtonType?)ButtonType.Primary));
+            __builder.AddComponentParameter(s++, "Block", true);
+            __builder.AddComponentParameter(s++, "OnClick", EventCallback.Factory.Create<Microsoft.AspNetCore.Components.Web.MouseEventArgs>(this, () => AddTrackBTask()));
+            __builder.AddAttribute(s++, "ChildContent", (RenderFragment)((b) => { b.AddContent(0, "添加到 Track B 任务库"); }));
+            __builder.CloseComponent();
+            __builder.CloseElement();
+
+            __builder.CloseElement();
+            __builder.CloseElement();
+        }
+        __builder.CloseElement();
+
+        // ========== 八、连环催办轰炸（BombardMode） ==========
+        __builder.OpenElement(s++, "div");
+        __builder.AddAttribute(s++, "class", "seb-section");
+        RenderCollapseTitle(__builder, ref s, "bombard", "连环催办轰炸 (BombardMode)", Configuration.MasterBombardMode);
+        if (SectionOpen("bombard", Configuration.MasterBombardMode))
+        {
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-card");
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-desc");
+            __builder.AddContent(s++, "用于 AI 执行高强度连环催办（StartBombard）：按短间隔连续推送提醒，并在达到升级轮数时自动双轨升级直推 QQ 私聊 + 桌宠强气泡。");
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-grid");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            RenderNumberField(__builder, ref s, "默认轰炸间隔 (秒)", Configuration.BombardDefaultIntervalSeconds, 5, 3600, v => Configuration.BombardDefaultIntervalSeconds = v, () => Configuration.BombardDefaultIntervalSeconds);
+            RenderNumberField(__builder, ref s, "默认最大轮数 (0=无限)", Configuration.BombardDefaultMaxRounds, 0, 200, v => Configuration.BombardDefaultMaxRounds = v, () => Configuration.BombardDefaultMaxRounds);
+            RenderNumberField(__builder, ref s, "默认升级双轨轮数", Configuration.BombardDefaultEscalateRound, 0, 50, v => Configuration.BombardDefaultEscalateRound = v, () => Configuration.BombardDefaultEscalateRound);
+            __builder.CloseElement();
+
+            __builder.OpenElement(s++, "div");
+            __builder.AddAttribute(s++, "class", "seb-row");
+            __builder.AddAttribute(s++, "style", "margin-top:10px;");
+            __builder.OpenElement(s++, "span");
+            __builder.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+            __builder.AddContent(s++, "有活跃轰炸任务时在挂件显示绯红「催」字呼吸徽章");
+            __builder.CloseElement();
+            RenderSwitch(__builder, ref s, Configuration.BombardShowInOverlay, v => Configuration.BombardShowInOverlay = v);
+            __builder.CloseElement();
+
+            if (SafeModule != null)
+            {
+                var bbList = SafeModule.GetBombardTasksSnapshot();
+                var bbActive = bbList.Where(t => t.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending).ToList();
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "margin-top:12px;border-top:1px dashed #f0d7e6;padding-top:10px;");
+                __builder.OpenElement(s++, "div");
+                __builder.AddAttribute(s++, "style", "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;");
+                __builder.OpenElement(s++, "span");
+                __builder.AddAttribute(s++, "style", "font-weight:600;color:#991b1b;font-size:13px;");
+                __builder.AddContent(s++, $"活跃催办任务 ({bbActive.Count}) · 历史记录 ({bbList.Count})");
+                __builder.CloseElement();
+                if (bbActive.Count > 0)
+                    RenderMiniActionBtn(__builder, ref s, "一键全停催办", "#dc2626", () => { SafeModule.ClearAllBombardFromUi(); StateHasChanged(); });
+                __builder.CloseElement();
+
+                foreach (var bb in bbList.Take(6))
+                {
+                    bool running = bb.Status is BombardTaskStatus.Bombarding or BombardTaskStatus.Pending;
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", $"display:flex;align-items:center;justify-content:space-between;padding:8px 12px;margin-bottom:6px;border-radius:10px;border:1px solid {(running ? "#fca5a5" : "#f3e8ee")};background:{(running ? "#fef2f2" : "#fdf9fb")};");
+                    __builder.OpenElement(s++, "div");
+                    __builder.OpenElement(s++, "div");
+                    __builder.AddAttribute(s++, "style", $"font-weight:600;font-size:12px;color:{(running ? "#b91c1c" : "#6b7280")};");
+                    __builder.AddContent(s++, $"[{bb.Id}] {bb.TaskName} ({bb.Status}) · 轮次 {bb.CurrentRound}/{(bb.MaxRounds > 0 ? bb.MaxRounds.ToString() : "∞")}");
+                    __builder.CloseElement();
+                    __builder.CloseElement();
+                    if (running)
+                    {
+                        string bId = bb.Id;
+                        RenderMiniActionBtn(__builder, ref s, "停催", "#dc2626", () => { SafeModule.StopBombardFromUi(bId); StateHasChanged(); });
+                    }
+                    __builder.CloseElement();
+                }
+                __builder.CloseElement();
+            }
+            __builder.CloseElement();
+        }
+        __builder.CloseElement();
+
         // ========== 尾部 ==========
         __builder.OpenElement(s++, "div");
         __builder.AddAttribute(s++, "style", "margin-top:20px;text-align:center;");
@@ -1884,16 +2465,50 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
             if (mode.IndependentActivity)
             {
                 b.OpenElement(s++, "div");
-                b.AddAttribute(s++, "class", "seb-grid");
-                b.AddAttribute(s++, "style", "margin-top:10px;");
-                RenderNumberField(b, ref s, "基础间隔 (秒)", mode.IntervalSeconds, 10, 86400,
-                    v => { mode.IntervalSeconds = v; StateHasChanged(); }, () => mode.IntervalSeconds);
-                RenderNumberField(b, ref s, "随机偏移 (秒)", mode.RandomOffsetSeconds, 0, 3600,
-                    v => { mode.RandomOffsetSeconds = v; StateHasChanged(); }, () => mode.RandomOffsetSeconds);
-                RenderNumberField(b, ref s, "间隔倍数", mode.IntervalMultiplier, 1, 10,
-                    v => { mode.IntervalMultiplier = v; StateHasChanged(); }, () => mode.IntervalMultiplier);
-                RenderNumberField(b, ref s, "最大翻倍次数", mode.MaxRetryCount, 0, 20,
-                    v => { mode.MaxRetryCount = v; StateHasChanged(); }, () => mode.MaxRetryCount);
+                b.AddAttribute(s++, "style", "margin-top:10px;padding:10px;background:#fff8fc;border:1px solid #f7d9ea;border-radius:10px;");
+                RenderTimingStrategyEditor(
+                    b, ref s,
+                    titlePrefix: $"「{mode.Name}」独立计时策略",
+                    mode: mode.TimingMode,
+                    setMode: v => { mode.TimingMode = v; StateHasChanged(); },
+                    interval: mode.IntervalSeconds,
+                    setInterval: v => { mode.IntervalSeconds = v; StateHasChanged(); },
+                    getInterval: () => mode.IntervalSeconds,
+                    offset: mode.RandomOffsetSeconds,
+                    setOffset: v => { mode.RandomOffsetSeconds = v; StateHasChanged(); },
+                    getOffset: () => mode.RandomOffsetSeconds,
+                    multiplier: mode.IntervalMultiplier,
+                    setMultiplier: v => { mode.IntervalMultiplier = v; StateHasChanged(); },
+                    getMultiplier: () => mode.IntervalMultiplier,
+                    maxRetry: mode.MaxRetryCount,
+                    setMaxRetry: v => { mode.MaxRetryCount = v; StateHasChanged(); },
+                    getMaxRetry: () => mode.MaxRetryCount,
+                    stepSeconds: mode.StepSeconds,
+                    setStepSeconds: v => { mode.StepSeconds = v; StateHasChanged(); },
+                    getStepSeconds: () => mode.StepSeconds,
+                    maxIntervalSeconds: mode.MaxIntervalSeconds,
+                    setMaxIntervalSeconds: v => { mode.MaxIntervalSeconds = v; StateHasChanged(); },
+                    getMaxIntervalSeconds: () => mode.MaxIntervalSeconds,
+                    sequenceSeconds: mode.SequenceSeconds,
+                    setSequenceSeconds: v => { mode.SequenceSeconds = v; StateHasChanged(); },
+                    sequenceLoop: mode.SequenceLoop,
+                    setSequenceLoop: v => { mode.SequenceLoop = v; StateHasChanged(); },
+                    clockTimes: mode.ClockTimes,
+                    setClockTimes: v => { mode.ClockTimes = v; StateHasChanged(); },
+                    timeWindow: mode.ActiveTimeWindow,
+                    setTimeWindow: v => { mode.ActiveTimeWindow = v; StateHasChanged(); },
+                    dayBits: mode.ActiveDayBits,
+                    toggleDayBit: day => { mode.ActiveDayBits ^= (1 << (int)day); StateHasChanged(); }
+                );
+                b.OpenElement(s++, "div");
+                b.AddAttribute(s++, "class", "seb-row");
+                b.AddAttribute(s++, "style", "margin-top:8px;");
+                b.OpenElement(s++, "span");
+                b.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+                b.AddContent(s++, "互动时重置本模式倒计时（关闭=不因聊天打断）");
+                b.CloseElement();
+                RenderSwitch(b, ref s, mode.ResetOnInteraction ?? true, v => { mode.ResetOnInteraction = v; StateHasChanged(); });
+                b.CloseElement();
                 b.CloseElement();
             }
         }
@@ -2071,5 +2686,164 @@ public partial class SystemEventBoostServiceUI : ModuleUIBase<SystemEventBoostSe
         b.CloseElement();
         RenderSwitch(b, ref s, value, setter);
         b.CloseElement();
+    }
+
+    void RenderOptionChip(RenderTreeBuilder b, ref int s, string label, bool active, Action onClick, string activeColor = "#ec4899")
+    {
+        b.OpenElement(s++, "span");
+        b.AddAttribute(s++, "style",
+            $"cursor:pointer;font-size:12px;font-weight:{(active ? 700 : 500)};padding:4px 10px;border-radius:999px;user-select:none;border:1px solid {(active ? activeColor : "#f2d6e5")};"
+            + $"background:{(active ? activeColor : "#fff")};color:{(active ? "#fff" : "#7c2d5a")};");
+        b.AddAttribute(s++, "onclick", onClick);
+        b.AddContent(s++, label);
+        b.CloseElement();
+    }
+
+    void RenderMiniActionBtn(RenderTreeBuilder b, ref int s, string label, string color, Action onClick)
+    {
+        b.OpenElement(s++, "span");
+        b.AddAttribute(s++, "style",
+            $"cursor:pointer;font-size:11px;font-weight:600;padding:3px 9px;border-radius:8px;user-select:none;color:{color};border:1px solid {color}55;background:#fff;");
+        b.AddAttribute(s++, "onclick", onClick);
+        b.AddContent(s++, label);
+        b.CloseElement();
+    }
+
+    void RenderTimingStrategyEditor(
+        RenderTreeBuilder b, ref int s,
+        string titlePrefix,
+        TimingMode mode, Action<TimingMode> setMode,
+        int interval, Action<int> setInterval, Expression<Func<int>> getInterval,
+        int offset, Action<int> setOffset, Expression<Func<int>> getOffset,
+        int multiplier, Action<int> setMultiplier, Expression<Func<int>> getMultiplier,
+        int maxRetry, Action<int> setMaxRetry, Expression<Func<int>> getMaxRetry,
+        int stepSeconds, Action<int> setStepSeconds, Expression<Func<int>> getStepSeconds,
+        int maxIntervalSeconds, Action<int> setMaxIntervalSeconds, Expression<Func<int>> getMaxIntervalSeconds,
+        string sequenceSeconds, Action<string> setSequenceSeconds,
+        bool sequenceLoop, Action<bool> setSequenceLoop,
+        string clockTimes, Action<string> setClockTimes,
+        string timeWindow, Action<string> setTimeWindow,
+        int dayBits, Action<DayOfWeek>? toggleDayBit)
+    {
+        b.OpenElement(s++, "div");
+        b.AddAttribute(s++, "style", "font-weight:600;color:#7c2d5a;font-size:12px;margin-bottom:6px;");
+        b.AddContent(s++, titlePrefix);
+        b.CloseElement();
+
+        b.OpenElement(s++, "div");
+        b.AddAttribute(s++, "style", "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;");
+        foreach (var (tm, label) in new[]
+        {
+            (TimingMode.Exponential, "指数翻倍"),
+            (TimingMode.Fixed, "固定间隔"),
+            (TimingMode.Linear, "线性递增"),
+            (TimingMode.Sequence, "逗号序列"),
+            (TimingMode.DailyClock, "定点时刻表"),
+        })
+        {
+            TimingMode captured = tm;
+            RenderOptionChip(b, ref s, label, mode == captured, () => setMode(captured));
+        }
+        b.CloseElement();
+
+        if (mode == TimingMode.Exponential)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "class", "seb-grid");
+            RenderNumberField(b, ref s, "基础间隔 (秒)", interval, 5, 86400, setInterval, getInterval);
+            RenderNumberField(b, ref s, "随机偏移 (秒)", offset, 0, 3600, setOffset, getOffset);
+            RenderNumberField(b, ref s, "间隔倍数", multiplier, 1, 10, setMultiplier, getMultiplier);
+            RenderNumberField(b, ref s, "最大翻倍次数", maxRetry, 0, 20, setMaxRetry, getMaxRetry);
+            RenderNumberField(b, ref s, "间隔上限封顶 (秒,0=不限)", maxIntervalSeconds, 0, 86400, setMaxIntervalSeconds, getMaxIntervalSeconds);
+            b.CloseElement();
+        }
+        else if (mode == TimingMode.Fixed)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "class", "seb-grid");
+            RenderNumberField(b, ref s, "恒定间隔 (秒)", interval, 5, 86400, setInterval, getInterval);
+            RenderNumberField(b, ref s, "随机抖动 (±秒)", offset, 0, 3600, setOffset, getOffset);
+            b.CloseElement();
+        }
+        else if (mode == TimingMode.Linear)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "class", "seb-grid");
+            RenderNumberField(b, ref s, "起始间隔 (秒)", interval, 5, 86400, setInterval, getInterval);
+            RenderNumberField(b, ref s, "每次递增步长 (秒)", stepSeconds, 0, 3600, setStepSeconds, getStepSeconds);
+            RenderNumberField(b, ref s, "封顶间隔 (秒,0=不限)", maxIntervalSeconds, 0, 86400, setMaxIntervalSeconds, getMaxIntervalSeconds);
+            RenderNumberField(b, ref s, "随机抖动 (±秒)", offset, 0, 3600, setOffset, getOffset);
+            b.CloseElement();
+        }
+        else if (mode == TimingMode.Sequence)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "margin-bottom:8px;");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "class", "seb-label");
+            b.AddContent(s++, "时间序列（支持 s/m/h，英文逗号分隔，如 30,60,3m,10m）");
+            b.CloseElement();
+            b.OpenComponent<Input<string>>(s++);
+            b.AddComponentParameter(s++, "Value", sequenceSeconds);
+            b.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, setSequenceSeconds));
+            b.CloseComponent();
+            b.CloseElement();
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "class", "seb-row");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-size:12px;color:#7c2d5a;");
+            b.AddContent(s++, "序列走完后从头循环（关=停留在最后一档）");
+            b.CloseElement();
+            RenderSwitch(b, ref s, sequenceLoop, setSequenceLoop);
+            b.CloseElement();
+        }
+        else if (mode == TimingMode.DailyClock)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "margin-bottom:8px;");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "class", "seb-label");
+            b.AddContent(s++, "定点时刻表（支持 08:30,12:00,22:00 或每小时整点/半点 :00,:30）");
+            b.CloseElement();
+            b.OpenComponent<Input<string>>(s++);
+            b.AddComponentParameter(s++, "Value", clockTimes);
+            b.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, setClockTimes));
+            b.CloseComponent();
+            b.CloseElement();
+        }
+
+        b.OpenElement(s++, "div");
+        b.AddAttribute(s++, "style", "margin-top:8px;");
+        b.OpenElement(s++, "span");
+        b.AddAttribute(s++, "class", "seb-label");
+        b.AddContent(s++, "允许活跃时间窗（如 08:00-23:00，可跨午夜 22:00-02:00，留空=全天）");
+        b.CloseElement();
+        b.OpenComponent<Input<string>>(s++);
+        b.AddComponentParameter(s++, "Placeholder", "留空全天生效，如 08:00-23:00");
+        b.AddComponentParameter(s++, "Value", timeWindow);
+        b.AddComponentParameter(s++, "ValueChanged", EventCallback.Factory.Create<string>(this, setTimeWindow));
+        b.CloseComponent();
+        b.CloseElement();
+
+        if (toggleDayBit != null)
+        {
+            b.OpenElement(s++, "div");
+            b.AddAttribute(s++, "style", "margin-top:8px;display:flex;gap:4px;align-items:center;");
+            b.OpenElement(s++, "span");
+            b.AddAttribute(s++, "style", "font-size:11px;color:#9d4b74;margin-right:4px;");
+            b.AddContent(s++, "生效星期(全灭=每天):");
+            b.CloseElement();
+            foreach (var (d, lbl) in new[]
+            {
+                (DayOfWeek.Monday, "一"), (DayOfWeek.Tuesday, "二"), (DayOfWeek.Wednesday, "三"),
+                (DayOfWeek.Thursday, "四"), (DayOfWeek.Friday, "五"), (DayOfWeek.Saturday, "六"), (DayOfWeek.Sunday, "日")
+            })
+            {
+                bool on = (dayBits & (1 << (int)d)) != 0;
+                DayOfWeek cap = d;
+                RenderOptionChip(b, ref s, lbl, on, () => toggleDayBit(cap));
+            }
+            b.CloseElement();
+        }
     }
 }

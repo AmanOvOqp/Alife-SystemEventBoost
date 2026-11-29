@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace Alife.Plugin.SystemEventBoost;
 
@@ -14,45 +16,332 @@ public enum ScheduledTaskType
 }
 
 /// <summary>
-/// 一个定时任务。循环任务与临时任务共用此模型，仅触发时间计算方式不同。
+/// 报点/任务灵活计时策略：全局周期报点、自定义报点模式、B轨第二主任务共用此引擎。
 /// </summary>
+public enum TimingMode
+{
+    /// <summary>指数翻倍（默认，对齐官方）：(Interval ± Offset) × Multiplier^min(layer, MaxRetry)，可选 MaxIntervalSeconds 封顶</summary>
+    Exponential = 0,
+    /// <summary>固定间隔：恒定 Interval ± Offset 秒，不随轮次递增</summary>
+    Fixed = 1,
+    /// <summary>线性递增：min(MaxCap, Interval + layer × StepSeconds) ± Offset</summary>
+    Linear = 2,
+    /// <summary>自定义序列：按 SequenceSeconds 逗号列表逐轮步进，末尾可选择停留末项或从头循环</summary>
+    Sequence = 3,
+    /// <summary>定点/周期时刻：按 ClockTimes（如 "08:30,12:00,18:30" 或每小时固定分钟 ":00,:30"）定时触发</summary>
+    DailyClock = 4,
+}
+
+/// <summary>
+/// 通用灵活计时规格参数（支持全局、报点模式、Track B 共用计算）
+/// </summary>
+public sealed class TimingSpec
+{
+    public TimingMode Mode { get; set; } = TimingMode.Exponential;
+    public int IntervalSeconds { get; set; } = 90;
+    public int RandomOffsetSeconds { get; set; } = 30;
+    public int IntervalMultiplier { get; set; } = 3;
+    public int MaxRetryCount { get; set; } = 4;
+    public int StepSeconds { get; set; } = 30;
+    public int MaxIntervalSeconds { get; set; }
+    public string SequenceSeconds { get; set; } = "30,60,180,300";
+    public bool SequenceLoop { get; set; }
+    public string ClockTimes { get; set; } = "09:00,12:00,18:00";
+    public string ActiveTimeWindow { get; set; } = "";
+    public int ActiveDayBits { get; set; }
+    public int MinIntervalFloor { get; set; } = 5;
+}
+
+/// <summary>
+/// 灵活计时引擎：负责把任意 TimingSpec + 连续触发轮次转换为精确的下次触发时刻与可读摘要。
+/// 支持固定间隔、线性递增、指数退避（含上限封顶）、自定义时间序列、定点时刻表，以及活跃星期/时段窗约束。
+/// </summary>
+public static class TimingEngine
+{
+    public static int[] ParseSequence(string? seqText, int minFloor = 5)
+    {
+        if (string.IsNullOrWhiteSpace(seqText))
+            return [Math.Max(minFloor, 30)];
+
+        List<int> list = [];
+        foreach (string raw in seqText.Split([',', '，', ';', '；', ' '], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string s = raw.Trim().ToLowerInvariant();
+            int val = 0;
+            if (s.EndsWith('h') && double.TryParse(s[..^1], NumberStyles.Any, CultureInfo.InvariantCulture, out double hv))
+                val = (int)Math.Round(hv * 3600);
+            else if (s.EndsWith('m') && double.TryParse(s[..^1], NumberStyles.Any, CultureInfo.InvariantCulture, out double mv))
+                val = (int)Math.Round(mv * 60);
+            else if (s.EndsWith('s') && double.TryParse(s[..^1], NumberStyles.Any, CultureInfo.InvariantCulture, out double sv))
+                val = (int)Math.Round(sv);
+            else if (int.TryParse(s, out int iv))
+                val = iv;
+
+            if (val > 0)
+                list.Add(Math.Max(minFloor, Math.Clamp(val, minFloor, 86400)));
+        }
+        return list.Count > 0 ? list.ToArray() : [Math.Max(minFloor, 30)];
+    }
+
+    public static List<(int StartMin, int EndMin)> ParseTimeWindows(string? windowText)
+    {
+        List<(int, int)> result = [];
+        if (string.IsNullOrWhiteSpace(windowText))
+            return result;
+
+        foreach (string seg in windowText.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var m = Regex.Match(seg.Trim(), @"^(\d{1,2}):(\d{2})\s*[-~至到]\s*(\d{1,2}):(\d{2})$");
+            if (!m.Success)
+                continue;
+            int sh = int.Parse(m.Groups[1].Value), sm = int.Parse(m.Groups[2].Value);
+            int eh = int.Parse(m.Groups[3].Value), em = int.Parse(m.Groups[4].Value);
+            if (sh < 0 || sh > 23 || sm < 0 || sm > 59 || eh < 0 || eh > 24 || em < 0 || em > 59)
+                continue;
+            int startMin = sh * 60 + sm;
+            int endMin = eh == 24 ? 1440 : eh * 60 + em;
+            if (startMin == endMin)
+                continue;
+            result.Add((startMin, endMin));
+        }
+        return result;
+    }
+
+    public static bool IsDayAllowed(int activeDayBits, DayOfWeek day) =>
+        activeDayBits == 0 || (activeDayBits & (1 << (int)day)) != 0;
+
+    public static bool IsInTimeWindow(DateTime dt, string? windowText, int activeDayBits)
+    {
+        if (!IsDayAllowed(activeDayBits, dt.DayOfWeek))
+            return false;
+        var windows = ParseTimeWindows(windowText);
+        if (windows.Count == 0)
+            return true;
+        int curMin = dt.Hour * 60 + dt.Minute;
+        foreach (var (s, e) in windows)
+        {
+            if (s < e)
+            {
+                if (curMin >= s && curMin < e)
+                    return true;
+            }
+            else
+            {
+                if (curMin >= s || curMin < e)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>若当前不在允许星期/时间窗内，向前扫描下一个允许进入的时刻（最长7天）</summary>
+    public static DateTime AdjustToWindow(DateTime candidate, string? windowText, int activeDayBits)
+    {
+        if (activeDayBits == 0 && string.IsNullOrWhiteSpace(windowText))
+            return candidate;
+
+        var windows = ParseTimeWindows(windowText);
+        if (IsInTimeWindow(candidate, windowText, activeDayBits))
+            return candidate;
+
+        for (int dayOffset = 0; dayOffset <= 7; dayOffset++)
+        {
+            DateTime date = candidate.Date.AddDays(dayOffset);
+            if (!IsDayAllowed(activeDayBits, date.DayOfWeek))
+                continue;
+
+            if (windows.Count == 0)
+            {
+                if (date > candidate)
+                    return date;
+            }
+            else
+            {
+                List<DateTime> candidates = [];
+                foreach (var (s, _) in windows)
+                {
+                    DateTime t = date.AddMinutes(s);
+                    if (t > candidate)
+                        candidates.Add(t);
+                }
+                if (candidates.Count > 0)
+                    return candidates.Min();
+            }
+        }
+        return candidate;
+    }
+
+    public static DateTime? ComputeNextClockTime(DateTime after, string? clockTimesText, string? windowText, int activeDayBits)
+    {
+        if (string.IsNullOrWhiteSpace(clockTimesText))
+            return null;
+
+        List<(bool hourly, int hour, int minute)> specs = [];
+        foreach (string raw in clockTimesText.Split([',', '，', ';', '；', ' '], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string s = raw.Trim();
+            var mHourly = Regex.Match(s, @"^:(\d{1,2})$");
+            if (mHourly.Success)
+            {
+                int min = int.Parse(mHourly.Groups[1].Value);
+                if (min is >= 0 and <= 59)
+                    specs.Add((true, 0, min));
+                continue;
+            }
+            var mDaily = Regex.Match(s, @"^(\d{1,2}):(\d{2})$");
+            if (mDaily.Success)
+            {
+                int h = int.Parse(mDaily.Groups[1].Value), m = int.Parse(mDaily.Groups[2].Value);
+                if (h is >= 0 and <= 23 && m is >= 0 and <= 59)
+                    specs.Add((false, h, m));
+            }
+        }
+        if (specs.Count == 0)
+            return null;
+
+        DateTime best = DateTime.MaxValue;
+        DateTime baseSearch = after.AddSeconds(1);
+        for (int dayOffset = 0; dayOffset <= 7; dayOffset++)
+        {
+            DateTime dayDate = baseSearch.Date.AddDays(dayOffset);
+            if (!IsDayAllowed(activeDayBits, dayDate.DayOfWeek))
+                continue;
+
+            foreach (var (hourly, h, m) in specs)
+            {
+                if (hourly)
+                {
+                    int startHour = dayOffset == 0 ? baseSearch.Hour : 0;
+                    for (int hh = startHour; hh <= 23; hh++)
+                    {
+                        DateTime cand = dayDate.AddHours(hh).AddMinutes(m);
+                        if (cand > baseSearch && IsInTimeWindow(cand, windowText, activeDayBits) && cand < best)
+                            best = cand;
+                    }
+                }
+                else
+                {
+                    DateTime cand = dayDate.AddHours(h).AddMinutes(m);
+                    if (cand > baseSearch && IsInTimeWindow(cand, windowText, activeDayBits) && cand < best)
+                        best = cand;
+                }
+            }
+            if (best != DateTime.MaxValue)
+                return best;
+        }
+        return best == DateTime.MaxValue ? null : best;
+    }
+
+    public static (int RawSeconds, DateTime NextTime) ComputeNext(TimingSpec spec, int layer, DateTime? nowOverride = null)
+    {
+        DateTime now = nowOverride ?? DateTime.Now;
+        int floor = Math.Max(5, spec.MinIntervalFloor);
+        int baseSec = Math.Max(floor, spec.IntervalSeconds);
+        int offset = Math.Max(0, spec.RandomOffsetSeconds);
+        int shake = offset > 0 ? Random.Shared.Next(-offset, offset + 1) : 0;
+        int cap = spec.MaxIntervalSeconds > 0 ? Math.Max(floor, spec.MaxIntervalSeconds) : 0;
+        int safeLayer = Math.Max(0, layer);
+
+        if (spec.Mode == TimingMode.DailyClock)
+        {
+            DateTime? nextClock = ComputeNextClockTime(now, spec.ClockTimes, spec.ActiveTimeWindow, spec.ActiveDayBits);
+            if (nextClock != null)
+            {
+                int sec = Math.Max(1, (int)Math.Ceiling((nextClock.Value - now).TotalSeconds));
+                return (sec, nextClock.Value);
+            }
+        }
+
+        int rawSec;
+        switch (spec.Mode)
+        {
+            case TimingMode.Fixed:
+                rawSec = Math.Max(floor, baseSec + shake);
+                break;
+
+            case TimingMode.Linear:
+            {
+                int step = Math.Max(0, spec.StepSeconds);
+                int val = baseSec + safeLayer * step + shake;
+                if (cap > 0)
+                    val = Math.Min(val, cap);
+                rawSec = Math.Max(floor, val);
+                break;
+            }
+
+            case TimingMode.Sequence:
+            {
+                int[] seq = ParseSequence(spec.SequenceSeconds, floor);
+                int idx = spec.SequenceLoop
+                    ? safeLayer % seq.Length
+                    : Math.Min(safeLayer, seq.Length - 1);
+                int val = seq[idx] + shake;
+                if (cap > 0)
+                    val = Math.Min(val, cap);
+                rawSec = Math.Max(floor, val);
+                break;
+            }
+
+            case TimingMode.Exponential:
+            default:
+            {
+                int mult = Math.Max(1, spec.IntervalMultiplier);
+                int maxRetry = Math.Clamp(spec.MaxRetryCount, 0, 20);
+                double pow = Math.Pow(mult, Math.Min(safeLayer, maxRetry));
+                double valD = (baseSec + shake) * pow;
+                if (valD > 86400) valD = 86400;
+                int val = (int)Math.Round(valD);
+                if (cap > 0)
+                    val = Math.Min(val, cap);
+                rawSec = Math.Max(floor, val);
+                break;
+            }
+        }
+
+        DateTime nextTime = now.AddSeconds(rawSec);
+        nextTime = AdjustToWindow(nextTime, spec.ActiveTimeWindow, spec.ActiveDayBits);
+        int finalSec = Math.Max(1, (int)Math.Ceiling((nextTime - now).TotalSeconds));
+        return (finalSec, nextTime);
+    }
+
+    public static string FormatSummary(TimingSpec spec)
+    {
+        int floor = Math.Max(5, spec.MinIntervalFloor);
+        int baseSec = Math.Max(floor, spec.IntervalSeconds);
+        int offset = Math.Max(0, spec.RandomOffsetSeconds);
+        string offsetStr = offset > 0 ? $"±{offset}" : "";
+        string capStr = spec.MaxIntervalSeconds > 0 ? $" 封顶{spec.MaxIntervalSeconds}s" : "";
+        string winStr = string.IsNullOrWhiteSpace(spec.ActiveTimeWindow) ? "" : $" [{spec.ActiveTimeWindow.Trim()}]";
+
+        string core = spec.Mode switch
+        {
+            TimingMode.Fixed => $"固定 {baseSec}s{offsetStr}",
+            TimingMode.Linear => $"线性 {baseSec}s{offsetStr} +{Math.Max(0, spec.StepSeconds)}s/轮{capStr}",
+            TimingMode.Sequence => $"序列 [{spec.SequenceSeconds}]{(spec.SequenceLoop ? "循环" : "驻末")}{offsetStr}{capStr}",
+            TimingMode.DailyClock => $"定点 [{spec.ClockTimes}]",
+            _ => $"指数 {baseSec}s{offsetStr} ×{Math.Max(1, spec.IntervalMultiplier)}^{Math.Clamp(spec.MaxRetryCount, 0, 20)}{capStr}",
+        };
+        return core + winStr;
+    }
+}
+
+/// <summary>一个定时任务</summary>
 public class ScheduledTask
 {
     public Guid Id { get; set; } = Guid.NewGuid();
-
-    /// <summary>任务名称（用于标识与展示）</summary>
     public string Name { get; set; } = "";
-
-    /// <summary>触发时发送给 AI 的指令内容</summary>
     public string Message { get; set; } = "";
-
     public ScheduledTaskType Type { get; set; } = ScheduledTaskType.Recurring;
-
-    /// <summary>循环任务的周几位图。bit0=周日, bit1=周一 ... bit6=周六；0 表示每天触发</summary>
     public int RecurringDayBits { get; set; }
-
-    /// <summary>循环任务的触发小时（0-23）</summary>
     public int Hour { get; set; }
-
-    /// <summary>循环任务的触发分钟（0-59）</summary>
     public int Minute { get; set; }
-
-    /// <summary>一次性任务的绝对触发时间（UTC）</summary>
     public DateTime? TriggerTimeUtc { get; set; }
-
-    /// <summary>是否启用</summary>
     public bool Enabled { get; set; } = true;
-
-    /// <summary>上次触发日期（yyyyMMdd），用于避免循环任务在同一天重复触发</summary>
     public string? LastTriggerDate { get; set; }
 
-    /// <summary>循环任务是否匹配指定星期（dayBits=0 表示每天）</summary>
-    public bool IsDayMatched(DayOfWeek dayOfWeek)
-    {
-        return RecurringDayBits == 0 || (RecurringDayBits & (1 << (int)dayOfWeek)) != 0;
-    }
+    public bool IsDayMatched(DayOfWeek dayOfWeek) =>
+        RecurringDayBits == 0 || (RecurringDayBits & (1 << (int)dayOfWeek)) != 0;
 
-    /// <summary>展示用描述（供 UI 使用）</summary>
     public string Display =>
         Type == ScheduledTaskType.Recurring
             ? $"{(RecurringDayBits == 0 ? "每天" : DayBitsText)} {Hour:00}:{Minute:00} — {Name}"
@@ -69,50 +358,172 @@ public class ScheduledTask
     }
 }
 
-/// <summary>
-/// 自定义报点模式：替换周期报点的提示词文本；可选是否使用「独立活跃机制」。
-/// 关闭独立计时时，报点间隔算法（基础间隔、随机偏移、翻倍等）与全局活跃机制完全一致；
-/// 开启后该模式使用自己的一组参数（每个模式独立计时，切换模式即切换报点节奏）。
-/// </summary>
+/// <summary>自定义报点模式：替换周期报点提示词，并支持独立灵活计时策略。</summary>
 public class CustomReportMode
 {
     public Guid Id { get; set; } = Guid.NewGuid();
-
-    /// <summary>模式名称（用于切换识别）</summary>
     public string Name { get; set; } = "";
-
-    /// <summary>周期报点提示词（替换默认的 UpdatePrompt）</summary>
     public string Prompt { get; set; } = "";
-
-    /// <summary>是否启用（停用后自动回退默认报点）</summary>
     public bool Enabled { get; set; } = true;
 
-    #region 独立活跃机制（IndependentActivity = true 时生效，默认沿用全局）
+    #region 独立活跃机制（IndependentActivity = true 时生效）
 
-    /// <summary>是否使用独立活跃机制：false=沿用全局活跃机制（默认），true=本模式独立计时</summary>
     public bool IndependentActivity { get; set; }
+    public TimingMode TimingMode { get; set; } = TimingMode.Exponential;
 
-    /// <summary>独立活跃机制：基础间隔（秒），最短 10 秒</summary>
+    /// <summary>向后兼容旧版 LinearBackoff 字段</summary>
+    public bool LinearBackoff
+    {
+        get => TimingMode == TimingMode.Linear;
+        set
+        {
+            if (value)
+                TimingMode = TimingMode.Linear;
+            else if (TimingMode == TimingMode.Linear)
+                TimingMode = TimingMode.Exponential;
+        }
+    }
+
     public int IntervalSeconds { get; set; } = 90;
-
-    /// <summary>独立活跃机制：随机偏移（秒）</summary>
     public int RandomOffsetSeconds { get; set; } = 30;
-
-    /// <summary>独立活跃机制：间隔倍数</summary>
     public int IntervalMultiplier { get; set; } = 3;
-
-    /// <summary>独立活跃机制：最大翻倍次数</summary>
     public int MaxRetryCount { get; set; } = 4;
+    public int StepSeconds { get; set; } = 30;
+
+    /// <summary>向后兼容旧版 LinearStepSeconds 字段</summary>
+    public int LinearStepSeconds
+    {
+        get => StepSeconds;
+        set => StepSeconds = Math.Max(0, value);
+    }
+
+    public int MaxIntervalSeconds { get; set; }
+    public string SequenceSeconds { get; set; } = "30,60,180,300";
+    public bool SequenceLoop { get; set; }
+    public string ClockTimes { get; set; } = "09:00,12:00,18:00";
+    public string ActiveTimeWindow { get; set; } = "";
+    public int ActiveDayBits { get; set; }
+    public bool? ResetOnInteraction { get; set; }
 
     #endregion
 
+    public TimingSpec ToTimingSpec(int minFloor = 5) => new()
+    {
+        Mode = TimingMode,
+        IntervalSeconds = IntervalSeconds,
+        RandomOffsetSeconds = RandomOffsetSeconds,
+        IntervalMultiplier = IntervalMultiplier,
+        MaxRetryCount = MaxRetryCount,
+        StepSeconds = StepSeconds,
+        MaxIntervalSeconds = MaxIntervalSeconds,
+        SequenceSeconds = SequenceSeconds,
+        SequenceLoop = SequenceLoop,
+        ClockTimes = ClockTimes,
+        ActiveTimeWindow = ActiveTimeWindow,
+        ActiveDayBits = ActiveDayBits,
+        MinIntervalFloor = minFloor,
+    };
+
     public string Display => Name;
 
-    /// <summary>展示用节奏摘要（沿用全局时由调用方拼接全局参数）</summary>
     public string ActivityText =>
         IndependentActivity
-            ? $"独立 {Math.Max(10, IntervalSeconds)}s±{Math.Max(0, RandomOffsetSeconds)} ×{Math.Max(1, IntervalMultiplier)}^{Math.Clamp(MaxRetryCount, 0, 20)}"
+            ? $"独立 · {TimingEngine.FormatSummary(ToTimingSpec())}{(ResetOnInteraction == false ? " · 免重置" : "")}"
             : "沿用全局";
+}
+
+/// <summary>
+/// Track B 自建任务项：像报点模式一样自由创建/编辑/切换，支持纯自建任务或直接多开主任务中的任一模式。
+/// </summary>
+public class TrackBTaskItem
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "";
+    public string Prompt { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>多开主任务模式名（留空=自建任务；"__DEFAULT__"=默认官方报点；"__STUDY__"=学习模式；或 CustomReportModes 名称）</summary>
+    public string? BoundReportModeName { get; set; }
+    /// <summary>多开主模式时是否沿用该主模式自身的计时设置</summary>
+    public bool FollowBoundTiming { get; set; } = true;
+
+    /// <summary>触发方式：Silent / Bubble / QQ / Poke</summary>
+    public string TriggerMode { get; set; } = "Poke";
+    public bool AutoLoop { get; set; } = true;
+    public int MaxTimes { get; set; }
+
+    public TimingMode TimingMode { get; set; } = TimingMode.Fixed;
+    public int IntervalSeconds { get; set; } = 900;
+    public int RandomOffsetSeconds { get; set; }
+    public int IntervalMultiplier { get; set; } = 2;
+    public int MaxRetryCount { get; set; } = 4;
+    public int StepSeconds { get; set; } = 60;
+    public int MaxIntervalSeconds { get; set; }
+    public string SequenceSeconds { get; set; } = "300,600,900,1800";
+    public bool SequenceLoop { get; set; }
+    public string ClockTimes { get; set; } = "10:00,15:00,20:00";
+    public string ActiveTimeWindow { get; set; } = "";
+    public int ActiveDayBits { get; set; }
+    public bool ResetOnInteraction { get; set; }
+
+    public TimingSpec ToTimingSpec(int minFloor = 5) => new()
+    {
+        Mode = TimingMode,
+        IntervalSeconds = IntervalSeconds,
+        RandomOffsetSeconds = RandomOffsetSeconds,
+        IntervalMultiplier = IntervalMultiplier,
+        MaxRetryCount = MaxRetryCount,
+        StepSeconds = StepSeconds,
+        MaxIntervalSeconds = MaxIntervalSeconds,
+        SequenceSeconds = SequenceSeconds,
+        SequenceLoop = SequenceLoop,
+        ClockTimes = ClockTimes,
+        ActiveTimeWindow = ActiveTimeWindow,
+        ActiveDayBits = ActiveDayBits,
+        MinIntervalFloor = minFloor,
+    };
+
+    public string SummaryText
+    {
+        get
+        {
+            string src = string.IsNullOrWhiteSpace(BoundReportModeName)
+                ? "自建"
+                : $"多开·{(BoundReportModeName == "__DEFAULT__" ? "默认官方报点" : (BoundReportModeName == "__STUDY__" ? "专注学习模式" : BoundReportModeName))}";
+            string timing = !string.IsNullOrWhiteSpace(BoundReportModeName) && FollowBoundTiming
+                ? "沿用主模式节奏"
+                : TimingEngine.FormatSummary(ToTimingSpec());
+            string loop = AutoLoop ? (MaxTimes > 0 ? $"最多{MaxTimes}次" : "循环") : "单次";
+            return $"{src} | {TriggerMode} | {timing} | {loop}";
+        }
+    }
+}
+
+/// <summary>连环催办轰炸任务状态</summary>
+public enum BombardTaskStatus
+{
+    Pending = 0,
+    Bombarding = 1,
+    Resolved = 2,
+    Exhausted = 3,
+    Stopped = 4,
+}
+
+/// <summary>连环催办轰炸任务持久化模型</summary>
+public class BombardTaskItem
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string TaskName { get; set; } = "";
+    public string? Prompt { get; set; }
+    public int IntervalSeconds { get; set; } = 30;
+    public int MaxRounds { get; set; } = 5;
+    public int CurrentRound { get; set; }
+    public int EscalateRound { get; set; } = 3;
+    public BombardTaskStatus Status { get; set; } = BombardTaskStatus.Bombarding;
+    public DateTime CreatedAt { get; set; } = DateTime.Now;
+    public DateTime NextTriggerAt { get; set; } = DateTime.Now.AddSeconds(30);
+    public DateTime? LastTriggeredAt { get; set; }
+    public string? ResolveReason { get; set; }
 }
 
 /// <summary>高峰时段区间（按北京时间判断）</summary>
@@ -120,26 +531,15 @@ public class TimeRange
 {
     public int StartHour { get; set; }
     public int EndHour { get; set; }
-
     public bool Contains(int hour) => hour >= StartHour && hour < EndHour;
 }
 
-/// <summary>
-/// 节假日区间（按北京时间日期判断，含首尾两天）。
-/// 用于峰谷节假日豁免：命中区间的当天全天视为谷价，不抑制自主活跃。
-/// </summary>
+/// <summary>节假日区间</summary>
 public class HolidayRange
 {
-    /// <summary>起始日期（当天 00:00，仅日期有效）</summary>
     public DateTime Start { get; set; }
-
-    /// <summary>结束日期（含当天）</summary>
     public DateTime End { get; set; }
-
-    /// <summary>节假日名称，如「国庆节」</summary>
     public string Name { get; set; } = "";
-
-    /// <summary>是否由插件内置表写入（UI 显示为「内置」，可删除或恢复）</summary>
     public bool Builtin { get; set; }
 
     public bool Contains(DateTime date)
@@ -156,16 +556,11 @@ public class HolidayRange
         $"{(Start.Date == End.Date ? $"{Start:yyyy-MM-dd}" : $"{Start:yyyy-MM-dd} ~ {End:yyyy-MM-dd}")}　{Name}{(Builtin ? "（内置）" : "")}";
 }
 
-/// <summary>
-/// 节假日内置表（离线保底）：中国法定节假日放假区间。
-/// 农历节日每年浮动，需随官方发布更新；用户可在配置面板增删，或开启「在线校准」自动刷新。
-/// </summary>
+/// <summary>节假日内置表（离线保底）</summary>
 public static class HolidayPreset
 {
-    /// <summary>内置节假日区间（当前为 2026 年，官方发布后新版本会补充新年度）</summary>
     public static List<HolidayRange> CreateBuiltin() =>
     [
-        // 依据《国务院办公厅关于 2026 年部分节假日安排的通知》
         new() { Start = new DateTime(2026, 1, 1), End = new DateTime(2026, 1, 3), Name = "元旦", Builtin = true },
         new() { Start = new DateTime(2026, 2, 15), End = new DateTime(2026, 2, 23), Name = "春节", Builtin = true },
         new() { Start = new DateTime(2026, 4, 4), End = new DateTime(2026, 4, 6), Name = "清明节", Builtin = true },
@@ -179,13 +574,9 @@ public static class HolidayPreset
 /// <summary>工作模式阶段</summary>
 public enum WorkPhase
 {
-    /// <summary>未启用</summary>
     None,
-    /// <summary>规划中（等待 AI 输出计划）</summary>
     Planning,
-    /// <summary>执行中（逐步推进步骤）</summary>
     Executing,
-    /// <summary>已暂停（等用户/ AI 恢复）</summary>
     Paused,
 }
 
@@ -211,112 +602,169 @@ public class WorkStep
 /// <summary>SystemEventBoost 配置</summary>
 public class SystemEventBoostServiceConfig
 {
-    #region 基础机制（继承官方主动事件）
+    #region 基础机制（继承官方主动事件并增强灵活计时）
 
     public string? StartPrompt { get; set; } = "(所有系统状态，如功能开关、当前位置，定时器等已全部重置)";
     public string? DestroyPrompt { get; set; } = "(系统已逐步关闭，不要执行强功能指令，仅可尝试道别操作)";
     public string? UpdatePrompt { get; set; } =
         "(如果你手头还有事情，请继续。否则你可以自由活动，比如主动找主人玩，或看新闻学知识、发起新话题、偷窥主人屏幕、去Q群找人聊天玩耍，等各种你能想象到的事)";
 
-    /// <summary>
-    /// 闲时行动建议预注入（对齐官方 5.x 的同名开关）：
-    /// 开启（默认）时把报点提示词一次性注入系统提示词，报点消息只写「请参考【闲时行动建议】」，省 token；
-    /// 关闭时每次报点都把提示词内联进报点消息，引导更强但更费 token。
-    /// 自定义报点模式始终内联该模式自己的提示词。改动需重载插件生效。
-    /// </summary>
     public bool UpdatePromptPreInject { get; set; } = true;
 
-    /// <summary>周期报点基础间隔（秒）</summary>
+    public TimingMode UpdateTimingMode { get; set; } = TimingMode.Exponential;
     public int UpdateInterval { get; set; } = 90;
-    /// <summary>周期报点随机偏移（秒）</summary>
     public int UpdateRandomOffset { get; set; } = 30;
-    /// <summary>周期报点间隔倍数</summary>
     public int UpdateIntervalMultiplier { get; set; } = 3;
-    /// <summary>周期报点最大翻倍次数</summary>
     public int UpdateMaxRetryCount { get; set; } = 4;
+    public int UpdateStepSeconds { get; set; } = 30;
+    public int UpdateMaxIntervalSeconds { get; set; }
+    public string UpdateSequenceSeconds { get; set; } = "30,60,180,300";
+    public bool UpdateSequenceLoop { get; set; }
+    public string UpdateClockTimes { get; set; } = "09:00,12:00,18:00";
+    public string UpdateActiveTimeWindow { get; set; } = "";
+    public int UpdateActiveDayBits { get; set; }
+    public bool ResetCountdownOnUserMessage { get; set; } = true;
+
+    public TimingSpec GlobalTimingSpec() => new()
+    {
+        Mode = UpdateTimingMode,
+        IntervalSeconds = UpdateInterval,
+        RandomOffsetSeconds = UpdateRandomOffset,
+        IntervalMultiplier = UpdateIntervalMultiplier,
+        MaxRetryCount = UpdateMaxRetryCount,
+        StepSeconds = UpdateStepSeconds,
+        MaxIntervalSeconds = UpdateMaxIntervalSeconds,
+        SequenceSeconds = UpdateSequenceSeconds,
+        SequenceLoop = UpdateSequenceLoop,
+        ClockTimes = UpdateClockTimes,
+        ActiveTimeWindow = UpdateActiveTimeWindow,
+        ActiveDayBits = UpdateActiveDayBits,
+        MinIntervalFloor = 5,
+    };
 
     #endregion
 
     #region 群聊互动
 
-    /// <summary>
-    /// 收到群聊消息时是否重置周期报点倒计时（默认开启）。
-    /// 开启：群聊消息与主人对话一样，重置连续触发计数并重新计算下次报点时刻（睡眠中除外，避免群消息打断睡眠）；
-    /// 关闭：只有主人对话会重置倒计时，群聊消息不打断自主活跃节奏。
-    /// </summary>
     public bool ResetCountdownOnGroupMessage { get; set; } = true;
 
     #endregion
 
     #region 注入设置
 
-    /// <summary>
-    /// 隐式注入（省 token）：开启后函数文档不直接注入系统提示词，
-    /// AI 先调用 <systemeventboost/> 按需加载（渐进式）；关闭则显式注入（默认）。
-    /// 注意：切换后需重载模块（或重启角色活动）才生效。
-    /// </summary>
     public bool ImplicitInjection { get; set; }
 
     #endregion
 
-    #region 模式总开关（关闭后不向 AI 提供该模式）
+    #region 模式总开关
 
-    /// <summary>游戏陪伴模式总开关</summary>
+    public bool MasterStudyMode { get; set; } = true;
+    public bool MasterTrackBMode { get; set; } = true;
+    public bool MasterBombardMode { get; set; } = true;
     public bool MasterGameMode { get; set; } = true;
-
-    /// <summary>睡眠模式总开关</summary>
     public bool MasterSleepMode { get; set; } = true;
-
-    /// <summary>勿扰模式总开关</summary>
     public bool MasterDndMode { get; set; } = true;
-
-    /// <summary>撒娇模式总开关</summary>
     public bool MasterCuteMode { get; set; } = true;
-
-    /// <summary>DeepSeek 峰谷模式总开关</summary>
     public bool MasterPeakMode { get; set; } = true;
-
-    /// <summary>工作模式总开关</summary>
     public bool MasterWorkMode { get; set; } = true;
-
-    /// <summary>自定义报点模式总开关</summary>
     public bool MasterReportMode { get; set; } = true;
-
-    /// <summary>定时任务总开关</summary>
     public bool MasterScheduledTask { get; set; } = true;
-
-    /// <summary>活跃间隔调整总开关</summary>
     public bool MasterInterval { get; set; } = true;
-
-    /// <summary>定点报时/等待（官方机制）总开关</summary>
     public bool MasterAwake { get; set; } = true;
 
     #endregion
 
     #region 自定义报点模式
 
-    /// <summary>自定义报点模式列表（仅替换报点提示词，间隔算法与官方一致）</summary>
     public List<CustomReportMode> CustomReportModes { get; set; } = [];
-
-    /// <summary>当前激活的自定义报点模式名称；null 或空 = 默认官方报点</summary>
     public string? ActiveReportModeName { get; set; }
+
+    #endregion
+
+    #region 第二主动事件（Track B 第二主轨 · 自建任务库 & 多开主任务）
+
+    public bool TrackBEnabled { get; set; }
+    public List<TrackBTaskItem> TrackBTasks { get; set; } = [];
+    public string? ActiveTrackBTaskName { get; set; }
+    public string? TrackBBoundReportModeName { get; set; }
+    public bool TrackBFollowBoundTiming { get; set; } = true;
+    public bool TrackBSuppressInWorkMode { get; set; }
+    public bool TrackBShowInOverlay { get; set; } = true;
+    public int TrackBAlertSeconds { get; set; } = 30;
+
+    public string TrackBTaskName { get; set; } = "自驱待办";
+    public string TrackBTriggerMode { get; set; } = "Poke";
+    public bool TrackBAutoLoop { get; set; } = true;
+    public int TrackBMaxTimes { get; set; }
+    public string TrackBPrompt { get; set; } =
+        "[系统] 第二主动事件（Track B）触发：你当前正同时跟进「{task}」。请以轻量的一两句话向主人汇报或提醒，不要打断主线程。";
+
+    public TimingMode TrackBTimingMode { get; set; } = TimingMode.Fixed;
+    public int TrackBIntervalSeconds { get; set; } = 900;
+    public int TrackBRandomOffsetSeconds { get; set; }
+    public int TrackBIntervalMultiplier { get; set; } = 2;
+    public int TrackBMaxRetryCount { get; set; } = 4;
+    public int TrackBStepSeconds { get; set; } = 60;
+    public int TrackBMaxIntervalSeconds { get; set; }
+    public string TrackBSequenceSeconds { get; set; } = "300,600,900,1800";
+    public bool TrackBSequenceLoop { get; set; }
+    public string TrackBClockTimes { get; set; } = "10:00,15:00,20:00";
+    public string TrackBActiveTimeWindow { get; set; } = "";
+    public int TrackBActiveDayBits { get; set; }
+    public bool TrackBResetOnInteraction { get; set; }
+
+    public TimingSpec TrackBDirectTimingSpec() => new()
+    {
+        Mode = TrackBTimingMode,
+        IntervalSeconds = TrackBIntervalSeconds,
+        RandomOffsetSeconds = TrackBRandomOffsetSeconds,
+        IntervalMultiplier = TrackBIntervalMultiplier,
+        MaxRetryCount = TrackBMaxRetryCount,
+        StepSeconds = TrackBStepSeconds,
+        MaxIntervalSeconds = TrackBMaxIntervalSeconds,
+        SequenceSeconds = TrackBSequenceSeconds,
+        SequenceLoop = TrackBSequenceLoop,
+        ClockTimes = TrackBClockTimes,
+        ActiveTimeWindow = TrackBActiveTimeWindow,
+        ActiveDayBits = TrackBActiveDayBits,
+        MinIntervalFloor = 5,
+    };
+
+    #endregion
+
+    #region 连环催办轰炸（BombardMode）
+
+    public int BombardDefaultIntervalSeconds { get; set; } = 30;
+    public int BombardDefaultMaxRounds { get; set; } = 5;
+    public int BombardDefaultEscalateRound { get; set; } = 3;
+    public bool BombardShowInOverlay { get; set; } = true;
+
+    #endregion
+
+    #region 学习模式（专注督导阶梯退避）
+
+    public bool StudyModeEnabled { get; set; }
+    public int StudyBaseIntervalSeconds { get; set; } = 30;
+    public int StudyStepSeconds { get; set; } = 50;
+    public int StudyMaxIntervalSeconds { get; set; } = 230;
+    public int StudySessionMinutes { get; set; } = 45;
+    public int StudyBreakMinutes { get; set; } = 10;
+    public int StudyBreakIntervalSeconds { get; set; } = 180;
+    public string StudyPrompt { get; set; } =
+        "【专注学习督导】主人专注学习中。1. 若接入状态感知与屏幕查看且正专心学习/看资料，则保持静默不打扰；2. 若发现未报备摸鱼/发呆/切游戏/离座，及时督促收心并调用 <ResetStudyFocus/> 重置巡检阶梯；3. 若主人主动提问，直击核心快速解答。";
 
     #endregion
 
     #region 定时任务
 
-    /// <summary>定时任务列表（循环 + 临时共用）</summary>
     public List<ScheduledTask> ScheduledTasks { get; set; } = [];
 
     #endregion
 
     #region 游戏陪伴模式
 
-    /// <summary>游戏陪伴模式开关</summary>
     public bool GameModeEnabled { get; set; }
-    /// <summary>游戏陪伴 Poke 间隔（秒）</summary>
     public int GamePokeIntervalSeconds { get; set; } = 60;
-    /// <summary>游戏陪伴 Poke 提示文本</summary>
     public string GamePrompt { get; set; } =
         "(游戏陪伴报点：请主动使用深度视觉查看屏幕上的游戏画面现状，看看主人玩得怎么样，然后给予贴心的鼓励或实用的建议。若视觉功能不可用，就自然地和主人聊两句游戏相关话题)";
 
@@ -324,19 +772,10 @@ public class SystemEventBoostServiceConfig
 
     #region 睡眠模式
 
-    /// <summary>默认睡眠时长（小时），AI 未指定时生效</summary>
     public int SleepDefaultHours { get; set; } = 8;
-    /// <summary>默认睡眠时长（分钟）</summary>
     public int SleepDefaultMinutes { get; set; }
-    /// <summary>睡眠期间是否不回复群聊信息</summary>
     public bool SleepSilentGroup { get; set; } = true;
-    /// <summary>
-    /// 睡醒提示文本。只在两个时机出现一次：
-    /// ① 到点自动睡醒：随本轮报点一起发出；
-    /// ② 主人在睡眠期间先发消息：直接并入主人那条消息（追加在消息末尾），不再单独多一轮提醒。
-    /// </summary>
     public string SleepWakePrompt { get; set; } = "(已睡醒，恢复正常自主活动)";
-    /// <summary>睡眠期间群聊消息的静默占位文本（会替换原始群聊消息，强约束 AI 不回复）</summary>
     public string SleepGroupSilencePrompt { get; set; } =
         "[系统] 主人正在休息（睡眠模式中）。请忽略本条群聊消息，保持绝对安静：不要执行任何动作、不要调用任何功能、不要发送任何消息。如果模型必须输出回复，请只输出一个不包含任何标签的裸文本逗号「,」。";
 
@@ -344,66 +783,36 @@ public class SystemEventBoostServiceConfig
 
     #region DeepSeek 峰谷模式
 
-    /// <summary>峰谷模式开关（高峰时段自动停止自主活跃）</summary>
     public bool PeakModeEnabled { get; set; } = true;
-    /// <summary>高峰时段是否同样抑制游戏陪伴模式</summary>
     public bool PeakSuppressGameMode { get; set; } = true;
-    /// <summary>高峰时段（北京时间）</summary>
     public List<TimeRange> PeakHours { get; set; } =
     [
         new() { StartHour = 9, EndHour = 12 },
         new() { StartHour = 14, EndHour = 18 },
     ];
-
-    /// <summary>
-    /// 峰谷机制生效的星期位图（bit0=周日, bit1=周一 … bit6=周六）。
-    /// 默认周一至周五开启、周六日关闭；用户可在配置面板逐日自由开关。
-    /// </summary>
     public int PeakDayBits { get; set; } = (1 << (int)DayOfWeek.Monday) | (1 << (int)DayOfWeek.Tuesday)
         | (1 << (int)DayOfWeek.Wednesday) | (1 << (int)DayOfWeek.Thursday) | (1 << (int)DayOfWeek.Friday);
-
-    /// <summary>
-    /// 节假日豁免（默认开启）：命中节假日列表的当天全天视为谷价，峰谷不生效（不抑制自主活跃）。
-    /// DeepSeek 计费在法定节假日按谷时价格，假期里主动活跃更划算；调休补班的周末不特殊处理，
-    /// 仍按上面的「生效星期」判断（即无视调休，周末照旧不参与峰谷）。
-    /// </summary>
     public bool PeakHolidayExempt { get; set; } = true;
-
-    /// <summary>节假日区间列表（默认写入内置表；可在配置面板增删）</summary>
     public List<HolidayRange> PeakHolidays { get; set; } = HolidayPreset.CreateBuiltin();
-
-    /// <summary>
-    /// 在线校准节假日表（默认关闭）：开启后每个自然年首次启动会联网获取当年节假日并写入列表
-    /// （仅补内置/在线来源的日期，用户手工添加的条目保留；请求失败静默忽略，不影响离线使用）。
-    /// </summary>
     public bool PeakHolidayAutoFetch { get; set; }
-
-    /// <summary>上次在线校准的年份（内部状态，避免一年内重复请求）</summary>
     public int PeakHolidayFetchedYear { get; set; }
 
     #endregion
 
     #region 勿扰模式
 
-    /// <summary>勿扰模式开关</summary>
     public bool DndModeEnabled { get; set; }
-    /// <summary>勿扰模式下 Poke 附加的约束文本</summary>
     public string DndPokeText { get; set; } =
         "(勿扰模式：主人暂时不想被打扰。禁止使用<speak>、<qchat>等会打扰主人的标签！你可以自主使用其他任何函数或工具做自己想做的事，比如玩浏览器、网络搜索、生图、在Q群聊天等。自主活动就好，不要打扰主人)";
-    /// <summary>勿扰模式下允许 AI 自主做的事（供提示词引用）</summary>
     public string DndAllowedActions { get; set; } = "玩浏览器、网络搜索、生图、Q群聊天";
 
     #endregion
 
     #region 撒娇模式
 
-    /// <summary>撒娇模式开关</summary>
     public bool CuteModeEnabled { get; set; }
-    /// <summary>撒娇模式最短活跃间隔（秒）</summary>
     public int CuteMinIntervalSeconds { get; set; } = 20;
-    /// <summary>撒娇模式智能节流：超过该秒数无真实互动则自动拉长活跃间隔，避免空转烧token</summary>
     public int CuteIdleThrottleSeconds { get; set; } = 60;
-    /// <summary>撒娇模式 Poke 附加文本</summary>
     public string CutePrompt { get; set; } =
         "(撒娇模式：多多主动找主人玩！主动发起话题、撩拨主人、表达想念。如果桌宠功能可用，请顺便使用桌宠在屏幕上活跃起来吸引主人注意；若不可用则忽略)";
 
@@ -411,68 +820,28 @@ public class SystemEventBoostServiceConfig
 
     #region 工作模式
 
-    /// <summary>工作模式总开关（关闭后 AI 无法进入工作模式）</summary>
     public bool WorkModeEnabled { get; set; } = true;
-
-    /// <summary>单步骤最大执行时间（秒），超时自动提醒 AI 报告进度或跳过</summary>
     public int WorkStepTimeoutSeconds { get; set; } = 120;
-
-    /// <summary>等待 AI 输出计划的超时（秒），超时提醒重新输出计划</summary>
     public int WorkPlanTimeoutSeconds { get; set; } = 90;
-
-    /// <summary>全部步骤完成后是否自动要求 AI 汇报总结</summary>
     public bool WorkAutoReport { get; set; } = true;
-
-    /// <summary>工作模式期间是否抑制游戏/撒娇等陪伴模式（专注任务）</summary>
     public bool WorkSuppressCompanionModes { get; set; } = true;
-
-    /// <summary>最大步骤数（防止 AI 拆分出过多步骤）</summary>
     public int WorkMaxSteps { get; set; } = 20;
-
-    /// <summary>工作模式下注入的可用工具触发标签（逗号分隔，告诉 AI 干活有哪些工具）</summary>
     public string WorkInjectedTools { get; set; } =
-        "<python/>写代码跑脚本、<process/>执行进程、<file/>读写文件、<browser/>操作浏览器、<smartwebsearch/>上网搜索、<skill/>加载技能、<AlifeMcp/>平台控制";
-
-    /// <summary>
-    /// 工作模式结束/中止时，清理「本次工作会话期间创建、且尚未触发」的临时任务（默认关闭）。
-    /// 开启可避免干活期间创建的临时任务残留成僵尸任务；但若你的临时任务本来就安排在
-    /// 工作结束之后触发（如「1 小时后提醒我」），开启会被一起清掉，请按需取舍。
-    /// </summary>
+        "Python写代码跑脚本、ProcessService执行进程、FileService读写文件、BrowserService操作浏览器、SkillService加载技能、DeveloperTools平台控制";
     public bool CleanWorkSessionTasksOnExit { get; set; }
 
     #endregion
 
     #region 倒计时挂件（全局窗口）
 
-    /// <summary>
-    /// 在对话窗口显示距下次自主活跃的倒计时挂件（框架 globalUI 全局渲染）：
-    /// 每个已激活角色一枚胶囊（状态色 + 倒计时），悬停展开详情卡（下次活跃时刻/间隔进度/睡眠/工作），
-    /// 卡内可"催一下"立即触发活跃；多角色共享一个挂件自动堆叠，并可自动避让其它插件的注入挂件。
-    /// </summary>
     public bool ShowCountdownOverlay { get; set; } = true;
-
-    /// <summary>挂件显示模式：false=显示剩余倒计时（默认），true=显示下次活跃时刻</summary>
     public bool OverlayClockMode { get; set; }
-
-    /// <summary>是否在胶囊上显示「本间隔进度环」</summary>
     public bool OverlayShowRing { get; set; } = true;
-
-    /// <summary>多角色时是否在胶囊上显示角色名</summary>
     public bool OverlayShowCharName { get; set; } = true;
-
-    /// <summary>挂件缩放百分比（60-160，默认 100）</summary>
     public int OverlayScalePercent { get; set; } = 100;
-
-    /// <summary>挂件不透明度百分比（30-100，默认 100）</summary>
     public int OverlayOpacityPercent { get; set; } = 100;
-
-    /// <summary>是否自动避让其它插件注入到页面的挂件（当前探测 TokenStats 的圆环）</summary>
     public bool OverlayAvoidOtherWidgets { get; set; } = true;
-
-    /// <summary>倒计时胶囊的自由摆放位置 X（像素；null=跟随编组锚定）。拖动胶囊后自动保存，重启 Alife 保留。</summary>
     public double? OverlayPillX { get; set; }
-
-    /// <summary>倒计时胶囊的自由摆放位置 Y（像素；null=跟随编组锚定）</summary>
     public double? OverlayPillY { get; set; }
 
     #endregion
